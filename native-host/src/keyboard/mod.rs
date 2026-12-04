@@ -435,8 +435,7 @@ impl KeyboardSink {
         }
 
         let applied = first + accepted;
-        for index in first..applied {
-            let change = pending.changes[index];
+        for change in &pending.changes[first..applied] {
             self.pressed[change.lane] = change.down;
         }
         pending.applied = applied;

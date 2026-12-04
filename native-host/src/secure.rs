@@ -593,7 +593,10 @@ impl<'a> TouchRecord<'a> {
         }
         let mut seen = [false; 256];
         let mut contacts = Contacts::default();
-        for contact in bytes[TOUCH_FRAME_HEADER_SIZE..length].chunks_exact(CONTACT_SIZE) {
+        for contact in bytes[TOUCH_FRAME_HEADER_SIZE..length]
+            .as_chunks::<CONTACT_SIZE>()
+            .0
+        {
             let pointer_id = contact[0];
             if std::mem::replace(&mut seen[pointer_id as usize], true) {
                 return Err(WireError::DuplicatePointer(pointer_id));
