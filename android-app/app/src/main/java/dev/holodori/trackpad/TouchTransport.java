@@ -21,7 +21,10 @@ interface TouchTransport {
             float[] y,
             float[] pressure,
             float[] touchMajor,
-            boolean[] touching
+            boolean[] touching,
+            // True when the caller will offer another sample of the same
+            // MotionEvent immediately; the last sample is always false.
+            boolean moreFollow
     );
     void close();
 }

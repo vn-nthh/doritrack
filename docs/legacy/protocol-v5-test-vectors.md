@@ -1,5 +1,11 @@
 # Protocol V5 test vectors
 
+> **Historical vectors:** these vectors describe the published v0.5.0–v0.5.2
+> builds. The current source implements
+> [protocol v6](../protocol/v6-test-vectors.md); the test code named below now
+> asserts the v6 vectors under version-neutral filenames (`secure_host.rs`,
+> `SecureProtocolTest.java`, `secure.rs`).
+
 These vectors freeze the byte-level interoperability contract between the Rust
 host and Android implementations. All integers in protocol headers are little
 endian, all hexadecimal strings are contiguous bytes, and all private keys in
@@ -70,8 +76,8 @@ lane pattern     = 6, 3, 6, 4, 2, 5, 5, 6
 
 The SAS digest is
 `BLAKE2s("holodori-v5-sas" || handshake_hash || phone_random || host_random)`.
-Lane mapping applies the rejection-sampling algorithm in `PROTOCOL_V5.md` and
-returns one-based lane numbers.
+Lane mapping applies the rejection-sampling algorithm in
+[protocol-v5.md](protocol-v5.md) and returns one-based lane numbers.
 
 ## Authenticated record and nonce progression
 

@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [string]$Name = "Doritrack-protocol-v5-dev",
+    [string]$Name = "Doritrack-protocol-v6-dev",
     [string]$CargoHome = "F:\.cargo",
     [string]$JavaHome = "",
     [string]$AndroidSdk = ""
@@ -54,10 +54,10 @@ try {
         throw "Protocol-v4 loopback recovery check failed."
     }
     cargo test --locked --release --lib `
-        v5_host::gameplay_tests::production_loopback_latency `
+        secure_host::gameplay_tests::production_loopback_latency `
         -- --ignored --exact --nocapture --test-threads=1
     if ($LASTEXITCODE -ne 0) {
-        throw "Protocol-v5 loopback recovery check failed."
+        throw "Protocol-v6 loopback recovery check failed."
     }
     cargo build --locked --release
     if ($LASTEXITCODE -ne 0) {
@@ -73,7 +73,7 @@ $AndroidDir = Join-Path $ProjectRoot "android-app"
     --project-dir $AndroidDir `
     --no-daemon `
     "-PholodoriVersionName=$Version" `
-    "-PholodoriVersionCode=42" `
+    "-PholodoriVersionCode=44" `
     requireReleaseSigning clean testDebugUnitTest testReleaseUnitTest assembleDebug assembleRelease lintDebug lintRelease
 if ($LASTEXITCODE -ne 0) {
     throw "Android release build failed."
@@ -138,14 +138,8 @@ Copy-Item $Apk $StandaloneApkPath
 Copy-Item (Join-Path $ProjectRoot "packaging\experimental\README.txt") $BundleDir
 Copy-Item (Join-Path $ProjectRoot "packaging\experimental\run-touch.cmd") $BundleDir
 Copy-Item (Join-Path $ProjectRoot "packaging\experimental\run-keys.cmd") $BundleDir
-Copy-Item (Join-Path $ProjectRoot "EXPERIMENTAL_ARCHITECTURE.md") $DocsDir
-Copy-Item (Join-Path $ProjectRoot "PROTOCOL_V5.md") $DocsDir
-Copy-Item (Join-Path $ProjectRoot "PROTOCOL_V5_TEST_VECTORS.md") $DocsDir
-Copy-Item (Join-Path $ProjectRoot "PROTOCOL_V4.md") $DocsDir
-Copy-Item (Join-Path $ProjectRoot "LATENCY_VALIDATION.md") $DocsDir
-Copy-Item (Join-Path $ProjectRoot "DIAGNOSTICS.md") $DocsDir
-New-Item -ItemType Directory -Path (Join-Path $DocsDir "docs"), (Join-Path $BundleDir "tools") | Out-Null
-Copy-Item -Recurse (Join-Path $ProjectRoot "docs\diagnostic-examples") (Join-Path $DocsDir "docs")
+Copy-Item -Recurse (Join-Path $ProjectRoot "docs\*") $DocsDir
+New-Item -ItemType Directory -Path (Join-Path $BundleDir "tools") | Out-Null
 Copy-Item (Join-Path $ProjectRoot "tools\diagnostic_report.py") (Join-Path $BundleDir "tools")
 Copy-Item (Join-Path $ProjectRoot "LICENSE") $DocsDir
 
@@ -156,14 +150,14 @@ $Dirty = if ($TrackedChanges) { "yes" } else { "no" }
 $BuildInfo = @(
     "name=$Name",
     "android_version_name=$Version",
-    "android_version_code=42",
+    "android_version_code=44",
     "built_utc=$([DateTime]::UtcNow.ToString('o'))",
     "branch=$Branch",
     "base_commit=$Commit",
     "working_tree_dirty=$Dirty",
     "transport=explicit-usb-tether-or-local-network-udp",
     "udp_port=42825",
-    "protocol=5",
+    "protocol=6",
     "legacy_protocol=4-usb-explicit",
     "windows_arch=x86_64",
     "windows_crt=static",

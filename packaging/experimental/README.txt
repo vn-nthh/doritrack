@@ -1,103 +1,93 @@
-HOLODORI LOSSLESS TOUCH - AUTHENTICATED LOCAL UDP
+DORITRACK - WINDOWS PORTABLE BUNDLE (PROTOCOL V6)
 =================================================
 
-This bundle defaults to authenticated protocol v5 over an explicitly selected
-USB-tether or Wi-Fi/local-network path. USB uses Android's normal tethering
-network and Windows' inbox RNDIS driver; Wi-Fi requires the phone and PC on the
-same private subnet. Legacy protocol v4 is available only as an explicit,
-unpaired USB migration option.
+This bundle uses authenticated Protocol v6 over an explicitly selected USB
+tethering or Wi-Fi / local-network link. USB uses Android's inbox USB
+tethering and Windows' built-in RNDIS driver; Wi-Fi requires both devices on
+the same private local subnet. Legacy Protocol v4 is available only as an
+explicit, unpaired USB-only migration option.
 
-Install:
-  1. Download the separate Doritrack-<release>-android.apk from the same
-     release as this Windows ZIP and copy it to the phone. The Windows ZIP
-     does not include the Android app.
-  2. Open the APK on the phone and approve installation from that source.
-     If Android reports a signature conflict, uninstall the existing Holodori
-     Controller first; release APKs use a private key, not the debug key.
-  3. For USB, enable Settings > Network & internet > Hotspot & tethering > USB
-     tethering, connect one data cable, and wait for the RNDIS adapter. For
-     Wi-Fi, connect the phone and PC to the same private local subnet.
+INSTALL:
+  1. Download the matching Doritrack-<release>-android.apk from the same
+     release as this Windows ZIP and install it on your phone (this ZIP
+     contains Windows files only).
+  2. If Android reports a signature conflict with an older v0.4.x or early
+     debug-signed alpha, uninstall the old app once, install the release-signed
+     APK, and pair again.
+  3. For USB: connect a data cable and turn on USB tethering in Android
+     settings. For Wi-Fi: connect both devices to the same private subnet.
 
-Start the Windows app:
-  1. Double-click HolodoriUsbController.exe.
-  2. Choose USB or Wi-Fi / local network on both the phone and host.
-  3. Press Pair on both. Replicate all eight numbered host lanes on the phone.
-     Approve on the host only while the real phone says "Pattern matched".
-  4. Set the lane keys if needed. V5 uses UDP port 42825 only on the selected
-     interface.
-  5. Leave "Save latency report when stopped" checked unless you do not want
-     a report.
-  6. Optional for USB only: check "Stop the PC from using the phone's internet"
-     to remove the phone's temporary internet gateway while Holodori is
-     running. The launcher already runs as administrator on Windows.
-  7. Press Start on the host and phone with the same transport selected.
-  8. Arrange and lock the play zone, optionally enable thumb mode, then tap,
-     hold, chord, and slide.
-  9. Press Stop in the app when finished. Held input is released safely and
-     the original tether routes are restored.
+START PLAYING:
+  1. Open HolodoriUsbController.exe and accept the administrator prompt.
+  2. Choose "USB cable" or "Wi-Fi" on both the PC and phone.
+  3. On first use, click Pair on both devices. Tap the eight numbered lanes
+     shown on the PC in order on the phone, confirm the phone displays
+     "Pattern matched", then click Approve on the PC.
+  4. Open Preferences to customize the six lane keys (default S D F J K L) or
+     enable optional features:
+     - "Don't use the phone's internet" (USB cable only): prevents Windows from
+       routing PC internet over mobile data and safely restores original routes
+       on Stop or crash recovery.
+     - "Separate fast same-lane taps (beta)": adds a fixed 2 ms gap on fast
+       same-lane re-taps so polling games recognize them without delaying
+       slides.
+     - "Save a latency report when stopping" (off by default): writes schema-2
+       diagnostics only after Stop.
+  5. Click Start on both devices with the same transport selected.
+  6. Arrange and lock the play area on the phone (or enable Thumb mode in phone
+     Preferences), then play.
+  7. Click Stop when finished. Held keys are released safely and any temporary
+     USB tether route protection is restored.
 
-Portable Windows app:
-  - The folder is self-contained for Holodori and needs no installer or custom
-    driver.
-  - The Tauri UI uses the Microsoft Edge WebView2 runtime supplied by supported
-    Windows 10/11 installations. If the app does not open, install or update
-    the WebView2 Runtime once from Microsoft.
+PORTABLE WINDOWS NOTES:
+  - Self-contained; no installer or custom driver is needed.
+  - Uses the system Microsoft Edge WebView2 Runtime (normally included with
+    Windows 10/11). Install or update WebView2 Runtime if the window does not
+    open.
 
-Test the Windows API without a phone:
+DIAGNOSTIC TOUCH-API SMOKE TEST (NO PHONE REQUIRED):
   1. Run Windows\holodori-touch-probe.exe.
   2. Run Windows\holodori-touch-smoke.exe.
   3. Expected: "Windows accepted DOWN + 48 UPDATE + UP touch frames".
 
-Keyboard mode:
-  - Edit the lane keys in HolodoriUsbController.exe. Test in Notepad before
-    testing in Holodori.
-  - If Holodori is elevated, run the launcher elevated too.
+CONNECTION & DIAGNOSTICS NOTES:
+  - Protocol v6 uses UDP port 42825 confined strictly to your selected USB or
+    private local-network interface. If Windows Firewall prompts, allow
+    Windows\holodori-native-host.exe on that private/USB interface only.
+  - Discovery uses HPP6 envelopes; authenticated gameplay uses HPT6/HPA6
+    ChaCha20-Poly1305 records with a fresh packet number and nonce per datagram
+    (1-16 already-queued frames per record, 64-bit selective ACK, and 2 ms
+    repair).
+  - Cumulative ACK advances only after Windows SendInput (or InjectTouchInput)
+    accepts the ordered frame.
+  - If no ordered frame commits for 32 ms while keys are held, the host
+    releases all injected input. After 64 ms without cumulative ACK progress or
+    backlog drain, the phone drops queued gameplay, reconnects with a fresh
+    Noise IK handshake and sequence-0 CANCEL, and restores still-held fingers
+    from the latest complete snapshot without replaying old notes.
+  - If the native host ever exits unexpectedly, the launcher releases all six
+    configured lane keys as a failsafe.
+  - When "Save a latency report when stopping" is enabled, reports are written
+    only after Stop to %LOCALAPPDATA%\Doritrack\Logs (open via Preferences ->
+    Open report folder). Schema-2 reports record directional clock-uncertainty
+    bounds (never RTT/2), separate current/historical/control/failed
+    populations, environment readback, and 32 ms clustered incidents. Use
+    tools\diagnostic_report.py to correlate host JSON with exported Android
+    diagnostic ZIPs offline.
 
-Connection diagnostics:
-  - "Pairing window open" means HPP5 discovery is confined to the selected
-    interface for 60 seconds.
-  - If Windows Firewall blocks discovery, permit inbound UDP 42825 for
-    Windows\holodori-native-host.exe only on the selected private interface.
-  - "Phone connected" means Noise IK authenticated the remembered phone and
-    HPT5/HPA5 control is active.
-  - Each immediate copy and 2 ms repair is independently encrypted with a new
-    packet number; cumulative ACK advances only after Windows accepts input.
-  - Wi-Fi pairing reports signal and authenticated path timing. 2.4, 5, and
-    6 GHz are accepted; poor measurements warn but never decide identity.
-  - A host read/ACK failure releases injected input before reconnecting. During
-    active play the phone abandons a link after 64 ms without cumulative ACK
-    progress, starts socket recovery with a 4 ms backoff, and restores
-    still-held contacts from its latest snapshot.
-  - HolodoriUsbController.exe collects metrics silently in memory when the
-    report option is checked. One report is written under
-    %LOCALAPPDATA%\Doritrack\Logs after Stop. Use Settings > Open report
-    folder, or paste this path into File Explorer. Nothing is formatted, sorted,
-    or written mid-play. Reports stay here when the app folder is upgraded.
-    Older releases left reports under Windows\Logs in their extracted folder.
-  - V5 and explicit legacy v4 use fixed UDP port 42825. V4 never runs on the
-    Wi-Fi listener. The 8.333 ms 120 Hz warning budget is applied automatically.
+SAFETY AND SCOPE:
+  - Sends ordinary Windows input only. Never opens, reads, or hooks the game
+    process.
+  - Legacy Protocol v4 (--legacy-v4) is unpaired, USB-only, and never runs on
+    the Wi-Fi listener.
 
-Metrics include:
-  - mean, max, p50, p90, p99, and p99.9;
-  - estimated current touch event-to-Windows latency;
-  - separate Android current dispatch and historical batch age;
-  - Android callback-to-write, symmetric one-way network, Windows sink, and
-    ACK time;
-  - replay, recovery incident, parser discard, and sink retry counters;
-  - all-session tail counts and one correlated worst-event stage breakdown;
-  - warnings at the 8.333 ms 120 Hz frame budget by default.
+DOCUMENTATION INCLUDED IN THIS BUNDLE:
+  - Docs\README.md                     Full documentation index
+  - Docs\architecture.md               System architecture & problem map
+  - Docs\engineering\                  Problem-to-solution engineering handbook
+  - Docs\protocol\v6.md                Normative Protocol v6 specification
+  - Docs\protocol\v6-test-vectors.md   Frozen interoperability test vectors
+  - Docs\guides\diagnostics.md         Report capture & correlation guide
+  - Docs\legacy\protocol-v4.md         Explicit USB-only legacy v4 reference
 
-Safety and scope:
-  - Release every finger before terminating keyboard mode.
-  - The host never opens or modifies the Holodori process.
-  - The separately shipped touch probe uses the Windows Touch API and a
-    separate WM_POINTER receiver for diagnostics only; the GUI launches keys
-    mode.
-  - During gameplay, 64 ms without cumulative ACK advancement makes the phone
-    drop queued gameplay and require fresh Noise IK plus session-start CANCEL,
-    so old input is not replayed late. Duplicate controls do not hide a stall.
-
-See Docs\EXPERIMENTAL_ARCHITECTURE.md, Docs\PROTOCOL_V5.md, and
-Docs\PROTOCOL_V5_TEST_VECTORS.md for current details. PROTOCOL_V4.md documents
-the explicit legacy migration mode.
-Verify every packaged file against SHA256SUMS.txt.
+Verify packaged files against SHA256SUMS.txt.

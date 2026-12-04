@@ -21,8 +21,9 @@ use std::time::{Duration, Instant};
 #[cfg(windows)]
 use windows_sys::Win32::Networking::WinSock::{
     AF_INET, CMSGHDR, IN_PKTINFO, IP_PKTINFO, IPPROTO_IP, LPFN_WSARECVMSG, MSG_CTRUNC,
-    SIO_GET_EXTENSION_FUNCTION_POINTER, SO_SNDTIMEO, SOCKADDR_IN, SOCKET, SOCKET_ERROR, SOL_SOCKET,
-    WSABUF, WSAGetLastError, WSAID_WSARECVMSG, WSAIoctl, WSAMSG, setsockopt,
+    SIO_GET_EXTENSION_FUNCTION_POINTER, SIO_UDP_CONNRESET, SO_SNDTIMEO, SOCKADDR_IN, SOCKET,
+    SOCKET_ERROR, SOL_SOCKET, WSABUF, WSAGetLastError, WSAID_WSARECVMSG, WSAIoctl, WSAMSG,
+    setsockopt,
 };
 
 pub const DEFAULT_UDP_PORT: u16 = 42_825;
@@ -42,6 +43,7 @@ impl UdpHost {
         let socket = UdpSocket::bind(("0.0.0.0", port))?;
         set_write_timeout(&socket, DATAGRAM_WRITE_TIMEOUT)?;
         enable_receive_interface(&socket)?;
+        ignore_port_unreachable(&socket)?;
         let port = socket.local_addr()?.port();
         socket.set_broadcast(true)?;
         socket.set_read_timeout(Some(DISCOVERY_READ_TIMEOUT))?;
@@ -368,6 +370,40 @@ pub(crate) fn enable_receive_interface(socket: &UdpSocket) -> io::Result<()> {
 
 #[cfg(not(any(windows, target_os = "linux")))]
 pub(crate) fn enable_receive_interface(_socket: &UdpSocket) -> io::Result<()> {
+    Ok(())
+}
+
+/// On Windows an ICMP port-unreachable for an earlier send (for example a
+/// discovery reply to a phone that has just closed its socket) makes the
+/// next receive fail with WSAECONNRESET. That would end a healthy session
+/// and release every held key, so turn the report off. Other systems do not
+/// surface it on an unconnected receive, and a connected socket's read
+/// errors already end the session there.
+#[cfg(windows)]
+pub(crate) fn ignore_port_unreachable(socket: &UdpSocket) -> io::Result<()> {
+    let disabled = 0_u32;
+    let mut returned = 0_u32;
+    let result = unsafe {
+        WSAIoctl(
+            socket.as_raw_socket() as SOCKET,
+            SIO_UDP_CONNRESET,
+            (&raw const disabled).cast(),
+            size_of::<u32>() as u32,
+            std::ptr::null_mut(),
+            0,
+            &mut returned,
+            std::ptr::null_mut(),
+            None,
+        )
+    };
+    if result == SOCKET_ERROR {
+        return Err(windows_socket_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub(crate) fn ignore_port_unreachable(_socket: &UdpSocket) -> io::Result<()> {
     Ok(())
 }
 

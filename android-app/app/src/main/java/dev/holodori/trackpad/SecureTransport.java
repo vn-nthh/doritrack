@@ -19,13 +19,13 @@ import java.nio.ByteOrder;
 import java.security.SecureRandom;
 import java.util.Arrays;
 import java.util.HashSet;
-import dev.holodori.trackpad.V5SendQueue.Frame;
+import dev.holodori.trackpad.SendQueue.Frame;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
-/** Authenticated protocol-v5 transport for pairing and lossless touch input. */
-final class V5Transport implements TouchTransport {
+/** Authenticated protocol-v6 transport for pairing and lossless touch input. */
+final class SecureTransport implements TouchTransport {
     interface PairingListener {
         void onPairingStatus(String message);
 
@@ -40,7 +40,7 @@ final class V5Transport implements TouchTransport {
         void onPairingFailed(String message);
     }
 
-    private static final String TAG = "HolodoriUDP5";
+    private static final String TAG = "HolodoriSecure";
     private static final String XX_NAME = "Noise_XX_25519_ChaChaPoly_BLAKE2s";
     private static final String IK_NAME = "Noise_IK_25519_ChaChaPoly_BLAKE2s";
     private static final long DISCOVERY_INTERVAL_NANOS = 100_000_000L;
@@ -60,56 +60,49 @@ final class V5Transport implements TouchTransport {
     private static final int INITIAL_SEND_COPIES = 2;
     private static final int DEFAULT_HOST_WINDOW = 64;
     private static final int MAX_HOST_WINDOW = 256;
-    private static final int MAX_TOUCH_PAYLOAD = V5Protocol.TOUCH_PAYLOAD_HEADER_SIZE
-            + TouchSample.MAX_CONTACTS * V5Protocol.CONTACT_SIZE;
+    private static final int MAX_TOUCH_FRAME = SecureProtocol.TOUCH_FRAME_HEADER_SIZE
+            + TouchSample.MAX_CONTACTS * SecureProtocol.CONTACT_SIZE;
     private static final int WRITER_READY_TIMEOUT_MILLIS = 1_000;
 
     private final Context context;
     private final TouchTransport.Listener listener;
-    private final V5Protocol.TransportKind transport;
+    private final SecureProtocol.TransportKind transport;
     private final CredentialStore credentials;
     private final WifiManager wifiManager;
     private final SecureRandom random = new SecureRandom();
     private final Object lifecycleLock = new Object();
     private final Object queueLock = new Object();
-    private final V5SendQueue unacknowledged = new V5SendQueue(MAX_HOST_WINDOW, MAX_TOUCH_PAYLOAD);
+    private final SendQueue unacknowledged = new SendQueue(MAX_HOST_WINDOW, MAX_TOUCH_FRAME);
     private final ArrayBlockingQueue<int[]> submittedPattern = new ArrayBlockingQueue<>(1);
-    private final int[] retainedPointerIds = new int[TouchSample.MAX_CONTACTS];
-    private final float[] retainedX = new float[TouchSample.MAX_CONTACTS];
-    private final float[] retainedY = new float[TouchSample.MAX_CONTACTS];
-    private final float[] retainedPressure = new float[TouchSample.MAX_CONTACTS];
-    private final float[] retainedTouchMajor = new float[TouchSample.MAX_CONTACTS];
-    private final boolean[] retainedTouching = new boolean[TouchSample.MAX_CONTACTS];
-    private final PressureFilter pressureFilter;
+    /** The latest complete snapshot: every queued frame, heartbeat, and reconstruction. */
+    private final ContactSnapshot retained = new ContactSnapshot();
 
     private volatile int generation;
     private volatile boolean running;
     private volatile boolean pairing;
-    private volatile V5NetworkBinding binding;
-    private volatile V5Protocol.Channel channel;
+    private volatile NetworkBinding binding;
+    private volatile SecureProtocol.Channel channel;
 
     private Thread controlThread;
     private Thread writerThread;
     private Thread watchdogThread;
     private Thread pairingThread;
-    private boolean hostReady;
     private boolean sessionStarted;
     private int hostWindow = DEFAULT_HOST_WINDOW;
     private int hostLaneCount = 6;
     private long sessionId;
     private long nextSequence;
-    private long highestAcknowledged = V5Protocol.NO_ACK;
+    private long highestAcknowledged = SecureProtocol.NO_ACK;
     private long lastHeartbeatNanos;
     private long lastPingNanos;
     private long nextPingId;
-    private long lastPongId = V5Protocol.NO_ACK;
+    private long lastPongId = SecureProtocol.NO_ACK;
     private long lastIdleResponseNanos;
     private long lastHostSendNanos;
     private long lastControlReceiveNanos;
     private long lastAcknowledgementProgressNanos;
     private long activePathStartedNanos;
     private int activeContactCount;
-    private int retainedContactCount;
     private boolean queueOverflowed;
     private final DiagnosticWorker diagnostics;
     // Unwrapped once per Start: reconnects must not repeat a Keystore unwrap
@@ -122,10 +115,10 @@ final class V5Transport implements TouchTransport {
     // no MAC retry, held to DTIM for power-saving receivers).
     private volatile InetSocketAddress lastHost;
 
-    V5Transport(
+    SecureTransport(
             Context context,
             TouchTransport.Listener listener,
-            V5Protocol.TransportKind transport
+            SecureProtocol.TransportKind transport
     ) {
         this.context = context.getApplicationContext() == null
                 ? context
@@ -133,8 +126,6 @@ final class V5Transport implements TouchTransport {
         this.listener = listener;
         this.transport = transport;
         credentials = new CredentialStore(this.context);
-        pressureFilter = PressureFilter.load(
-                this.context.getSharedPreferences("trackpad", Context.MODE_PRIVATE));
         wifiManager = (WifiManager) this.context.getSystemService(Context.WIFI_SERVICE);
         diagnostics = this.context.getSharedPreferences("trackpad", Context.MODE_PRIVATE)
                 .getBoolean("diagnostics", false)
@@ -150,7 +141,7 @@ final class V5Transport implements TouchTransport {
             int pairGeneration = ++generation;
             pairingThread = new Thread(
                     () -> pairingLoop(pairGeneration, callback),
-                    "UDP5 secure pairing"
+                    "Secure pairing"
             );
             pairingThread.start();
         }
@@ -195,15 +186,15 @@ final class V5Transport implements TouchTransport {
             int sessionGeneration = ++generation;
             controlThread = new Thread(
                     traced(() -> controlLoop(sessionGeneration)),
-                    "UDP5 handshake and acknowledgements"
+                    "Secure handshake and ACKs"
             );
             writerThread = new Thread(
                     traced(() -> writerLoop(sessionGeneration, writerReady)),
-                    "UDP5 touch writer"
+                    "Secure touch writer"
             );
             watchdogThread = new Thread(
                     traced(() -> watchdogLoop(sessionGeneration)),
-                    "UDP5 liveness watchdog"
+                    "Secure liveness watchdog"
             );
             controlThread.start();
             writerThread.start();
@@ -213,22 +204,16 @@ final class V5Transport implements TouchTransport {
             if (!writerReady.await(WRITER_READY_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS)
                     || !running) {
                 closeInternal(0, false);
-                listener.onConnectionChanged(false, "V5 writer did not become ready");
+                listener.onConnectionChanged(false, "Touch writer did not become ready");
                 return false;
             }
         } catch (InterruptedException error) {
             Thread.currentThread().interrupt();
             closeInternal(0, false);
-            listener.onConnectionChanged(false, "V5 connection interrupted");
+            listener.onConnectionChanged(false, "Connection interrupted");
             return false;
         }
-        listener.onConnectionChanged(
-                false,
-                "Searching for the paired host over "
-                        + (transport == V5Protocol.TransportKind.WIFI
-                        ? "Wi-Fi / local network"
-                        : "USB tethering")
-        );
+        listener.onConnectionChanged(false, "Searching for the paired host over " + transportLabel());
         return true;
     }
 
@@ -251,24 +236,18 @@ final class V5Transport implements TouchTransport {
             float[] y,
             float[] pressure,
             float[] touchMajor,
-            boolean[] touching
+            boolean[] touching,
+            boolean moreFollow
     ) {
         if (contactCount < 0 || contactCount > TouchSample.MAX_CONTACTS) {
             throw new IllegalArgumentException("Unsupported contact count: " + contactCount);
         }
         synchronized (queueLock) {
             boolean wasActiveDataPath = hasActiveDataPathLocked();
-            pressureFilter.update(action, actionPointerId, contactCount, pointerIds, pressure, touching);
-            activeContactCount = countActiveContacts(touching, contactCount);
-            retainContactsLocked(
-                    contactCount,
-                    pointerIds,
-                    x,
-                    y,
-                    pressure,
-                    touchMajor,
-                    touching
-            );
+            retained.copyFrom(contactCount, pointerIds, x, y, pressure, touchMajor, touching);
+            activeContactCount = retained.activeCount();
+            int frameFlags = (locked ? TouchSample.FRAME_FLAG_LOCKED : 0)
+                    | (historical ? TouchSample.FRAME_FLAG_HISTORICAL : 0);
             // Handshake and sequence-zero CANCEL form a hard boundary. Keep
             // only the latest snapshot until the host commits that boundary.
             if (!running || !sessionStarted) {
@@ -276,43 +255,25 @@ final class V5Transport implements TouchTransport {
                         eventNanos, historical ? 1 : 0, 1, 0, 0, 0, 0, 0);
                 return;
             }
-            enqueueFrameLocked(
-                    action,
-                    actionPointerId,
-                    locked,
-                    false,
-                    eventNanos,
-                    callbackNanos,
-                    historical,
-                    contactCount,
-                    pointerIds,
-                    x,
-                    y,
-                    pressure,
-                    touchMajor,
-                    touching
-            );
+            enqueueFrameLocked(action, actionPointerId, frameFlags, eventNanos, callbackNanos, retained);
             updateActivePathStateLocked(wasActiveDataPath, System.nanoTime());
-            queueLock.notifyAll();
+            // The rest of this MotionEvent's samples are already in hand and
+            // follow within microseconds; waking once lets one sealed record
+            // carry them all instead of sealing each sample separately.
+            if (!moreFollow) queueLock.notifyAll();
         }
     }
 
-    private void enqueueFrameLocked(
+    /** Queues one frame; returns null, flagging overflow, when the window is full. */
+    private Frame enqueueFrameLocked(
             int action,
             int actionPointerId,
-            boolean locked,
-            boolean sessionStart,
+            int frameFlags,
             long eventNanos,
             long callbackNanos,
-            boolean historical,
-            int contactCount,
-            int[] pointerIds,
-            float[] x,
-            float[] y,
-            float[] pressure,
-            float[] touchMajor,
-            boolean[] touching
+            ContactSnapshot contacts
     ) {
+        boolean historical = (frameFlags & TouchSample.FRAME_FLAG_HISTORICAL) != 0;
         if (unacknowledged.size() >= MAX_HOST_WINDOW) {
             // Never evict or coalesce gameplay. The watchdog turns this into
             // a clean authenticated-session failure and the retained snapshot
@@ -321,88 +282,68 @@ final class V5Transport implements TouchTransport {
             if (diagnostics != null) recordLocked(DiagnosticRecorder.NOT_QUEUED, callbackNanos, -1,
                     eventNanos, historical ? 1 : 0, 2, unacknowledged.size(), hostWindow, 0, 0, 0);
             queueLock.notifyAll();
-            return;
+            return null;
         }
         long sequence = nextSequence++;
-        int payloadLength = V5Protocol.TOUCH_PAYLOAD_HEADER_SIZE
-                + contactCount * V5Protocol.CONTACT_SIZE;
+        int payloadLength = SecureProtocol.TOUCH_FRAME_HEADER_SIZE
+                + contacts.count * SecureProtocol.CONTACT_SIZE;
         Frame pending = unacknowledged.add(sequence, payloadLength, System.nanoTime());
         ByteBuffer packet = pending.writer;
         packet.putLong(eventNanos);
         packet.putLong(callbackNanos);
-        packet.putLong(0L);
-        packet.putLong(0L);
-        packet.putLong(0L);
         packet.put((byte) action);
         packet.put((byte) (actionPointerId & 0xFF));
-        packet.put((byte) contactCount);
-        int frameFlags = locked ? TouchSample.FRAME_FLAG_LOCKED : 0;
-        if (sessionStart) frameFlags |= TouchSample.FRAME_FLAG_SESSION_START;
-        if (historical) frameFlags |= TouchSample.FRAME_FLAG_HISTORICAL;
+        packet.put((byte) contacts.count);
         packet.put((byte) frameFlags);
         if (diagnostics != null) recordLocked(DiagnosticRecorder.QUEUED,
                 pending.queuedNanos, sequence, eventNanos, callbackNanos,
-                diagnosticFlags(action, sessionStart, historical), unacknowledged.size(), hostWindow, 0, 0, 0);
-        for (int index = 0; index < contactCount; index++) {
-            float localX = x[index];
-            float localY = y[index];
+                diagnosticFlags(action, frameFlags), unacknowledged.size(), hostWindow, 0, 0, 0);
+        for (int index = 0; index < contacts.count; index++) {
+            float localX = contacts.x[index];
+            float localY = contacts.y[index];
+            boolean touching = contacts.touching[index];
             boolean inside = localX >= 0f && localX <= 1f
                     && localY >= 0f && localY <= 1f;
             int contactFlags = inside ? TouchSample.CONTACT_FLAG_INSIDE : 0;
-            if (touching[index]) contactFlags |= TouchSample.CONTACT_FLAG_TIP;
-            contactFlags |= pressureFilter.contactFlags(pointerIds[index], touching[index]);
-            packet.put((byte) (pointerIds[index] & 0xFF));
+            if (touching) contactFlags |= TouchSample.CONTACT_FLAG_TIP;
+            packet.put((byte) (contacts.pointerIds[index] & 0xFF));
             packet.put((byte) contactFlags);
             packet.putShort((short) clampFixed(localX));
             packet.putShort((short) clampFixed(localY));
-            packet.putShort((short) normalizeUnsigned(pressure[index]));
-            packet.putShort((short) normalizeUnsigned(touchMajor[index]));
+            packet.putShort((short) normalizeUnsigned(contacts.pressure[index]));
+            packet.putShort((short) normalizeUnsigned(contacts.touchMajor[index]));
         }
+        return pending;
     }
 
     private void controlLoop(int sessionGeneration) {
         try {
-            V5NetworkBinding sessionBinding = V5NetworkBinding.open(context, transport);
+            NetworkBinding sessionBinding = NetworkBinding.open(context, transport);
             if (!installBinding(sessionGeneration, sessionBinding)) return;
-            V5Protocol.Channel sessionChannel = establishRemembered(
+            SecureProtocol.HostControl control = new SecureProtocol.HostControl();
+            EstablishedChannel established = establishRemembered(
                     sessionGeneration,
-                    sessionBinding
+                    sessionBinding,
+                    control
             );
-            if (!installChannel(sessionGeneration, sessionChannel)) return;
+            if (!installChannel(sessionGeneration, established.channel)) return;
+            startSession(sessionGeneration, control, established.receivedNanos);
 
-            long helloDeadline = System.nanoTime() + HANDSHAKE_TIMEOUT_NANOS;
-            V5Protocol.RecordHeader header = new V5Protocol.RecordHeader();
-            byte[] controlPayload = new byte[V5Protocol.CONTROL_PAYLOAD_SIZE];
-            ByteBuffer control = ByteBuffer.wrap(controlPayload).order(ByteOrder.LITTLE_ENDIAN);
-            byte[] receiveBytes = new byte[V5Protocol.MAX_DATAGRAM_SIZE];
+            SecureProtocol.RecordHeader header = new SecureProtocol.RecordHeader();
+            byte[] controlPayload = new byte[SecureProtocol.CONTROL_PAYLOAD_SIZE];
+            byte[] receiveBytes = new byte[SecureProtocol.MAX_DATAGRAM_SIZE];
             DatagramPacket incoming = new DatagramPacket(receiveBytes, receiveBytes.length);
-            while (isGameplayActive(sessionGeneration) && !hostReady) {
-                if (System.nanoTime() >= helloDeadline) {
-                    throw new IOException("Authenticated host HELLO timed out");
-                }
-                boolean received = receiveAuthenticated(
-                        sessionGeneration,
-                        sessionBinding,
-                        sessionChannel,
-                        receiveBytes,
-                        incoming,
-                        header,
-                        controlPayload
-                );
-                if (received) handleHostControl(sessionGeneration, header, control);
-            }
-
             while (isGameplayActive(sessionGeneration)) {
                 boolean received = receiveAuthenticated(
                         sessionGeneration,
                         sessionBinding,
-                        sessionChannel,
+                        established.channel,
                         receiveBytes,
                         incoming,
                         header,
                         controlPayload
                 );
-                if (received) handleHostControl(sessionGeneration, header, control);
+                if (received) handleHostControl(sessionGeneration, header, controlPayload, control);
                 checkHostTimeout(sessionGeneration);
             }
         } catch (Exception error) {
@@ -410,9 +351,25 @@ final class V5Transport implements TouchTransport {
         }
     }
 
-    private V5Protocol.Channel establishRemembered(
+    /** A remembered-peer channel and when its IK response arrived. */
+    private static final class EstablishedChannel {
+        final SecureProtocol.Channel channel;
+        final long receivedNanos;
+
+        EstablishedChannel(SecureProtocol.Channel channel, long receivedNanos) {
+            this.channel = channel;
+            this.receivedNanos = receivedNanos;
+        }
+    }
+
+    /**
+     * Runs Noise IK with the paired host. IK message 2 carries the host's session
+     * parameters, decoded into {@code parameters}, so the session starts at once.
+     */
+    private EstablishedChannel establishRemembered(
             int sessionGeneration,
-            V5NetworkBinding sessionBinding
+            NetworkBinding sessionBinding,
+            SecureProtocol.HostControl parameters
     ) throws Exception {
         CredentialStore.Identity identity = rememberedIdentity();
         if (identity == null || !identity.hasPairedHost()) {
@@ -420,20 +377,20 @@ final class V5Transport implements TouchTransport {
         }
         HandshakeState handshake = null;
         byte[] exchangeId = new byte[16];
-        byte[] message = new byte[V5Protocol.MAX_DATAGRAM_SIZE];
-        byte[] payload = new byte[V5Protocol.MAX_DATAGRAM_SIZE];
+        byte[] message = new byte[SecureProtocol.MAX_DATAGRAM_SIZE];
+        byte[] payload = new byte[SecureProtocol.MAX_DATAGRAM_SIZE];
         try {
             random.nextBytes(exchangeId);
             handshake = new HandshakeState(IK_NAME, HandshakeState.INITIATOR);
             handshake.getLocalKeyPair().setPrivateKey(identity.privateKey, 0);
             handshake.getRemotePublicKey().setPublicKey(identity.pairedHostPublicKey, 0);
-            byte[] prologue = V5Protocol.prologue(transport, exchangeId);
+            byte[] prologue = SecureProtocol.prologue(transport, exchangeId);
             handshake.setPrologue(prologue, 0, prologue.length);
             Arrays.fill(prologue, (byte) 0);
             handshake.start();
             int messageLength = handshake.writeMessage(message, 0, null, 0, 0);
-            byte[] request = V5Protocol.encodePairEnvelope(
-                    V5Protocol.IK_MESSAGE_1,
+            byte[] request = SecureProtocol.encodePairEnvelope(
+                    SecureProtocol.IK_MESSAGE_1,
                     exchangeId,
                     1,
                     transport,
@@ -444,8 +401,8 @@ final class V5Transport implements TouchTransport {
             long retryInterval = REMEMBERED_FIRST_RETRY_NANOS;
             InetSocketAddress preferredHost = lastHost;
             DatagramPacket incoming = new DatagramPacket(
-                    new byte[V5Protocol.MAX_DATAGRAM_SIZE],
-                    V5Protocol.MAX_DATAGRAM_SIZE
+                    new byte[SecureProtocol.MAX_DATAGRAM_SIZE],
+                    SecureProtocol.MAX_DATAGRAM_SIZE
             );
             while (isGameplayActive(sessionGeneration) && System.nanoTime() < deadline) {
                 long now = System.nanoTime();
@@ -460,19 +417,20 @@ final class V5Transport implements TouchTransport {
                 } catch (SocketTimeoutException ignored) {
                     continue;
                 }
+                long receivedNanos = System.nanoTime();
                 InetSocketAddress source = (InetSocketAddress) incoming.getSocketAddress();
-                V5Protocol.PairEnvelope envelope;
+                SecureProtocol.PairEnvelope envelope;
                 try {
-                    envelope = V5Protocol.decodePairEnvelope(
+                    envelope = SecureProtocol.decodePairEnvelope(
                             incoming.getData(),
                             incoming.getLength()
                     );
-                } catch (V5Protocol.ProtocolException ignored) {
+                } catch (SecureProtocol.ProtocolException ignored) {
                     continue;
                 }
                 if (envelope.transport != transport
                         || !Arrays.equals(envelope.exchangeId, exchangeId)
-                        || envelope.kind != V5Protocol.IK_CONTINUE
+                        || envelope.kind != SecureProtocol.IK_CONTINUE
                         || envelope.step != 2
                         || !sessionBinding.acceptAndPin(source)) {
                     continue;
@@ -484,14 +442,19 @@ final class V5Transport implements TouchTransport {
                         payload,
                         0
                 );
-                if (decrypted != 0 || handshake.getAction() != HandshakeState.SPLIT) {
+                if (decrypted != SecureProtocol.SESSION_PARAMETERS_SIZE
+                        || handshake.getAction() != HandshakeState.SPLIT) {
                     throw new IOException("Malformed Noise IK response");
                 }
+                SecureProtocol.decodeHostControl(payload, decrypted, MAX_HOST_WINDOW, parameters);
                 byte[] handshakeHash = handshake.getHandshakeHash().clone();
                 CipherStatePair split = handshake.split();
                 lastHost = source;
                 try {
-                    return new V5Protocol.Channel(split, handshakeHash);
+                    return new EstablishedChannel(
+                            new SecureProtocol.Channel(split, handshakeHash),
+                            receivedNanos
+                    );
                 } finally {
                     Arrays.fill(handshakeHash, (byte) 0);
                 }
@@ -505,13 +468,50 @@ final class V5Transport implements TouchTransport {
         }
     }
 
+    /**
+     * Opens a fresh gameplay session: sequence zero is the session-start CANCEL,
+     * then a reconstruction of any held contacts. The host applies sequences in
+     * order, so neither waits for an ACK, and taps meanwhile are sent rather than
+     * collapsing into the retained snapshot.
+     */
+    private void startSession(
+            int sessionGeneration,
+            SecureProtocol.HostControl parameters,
+            long receivedNanos
+    ) {
+        synchronized (queueLock) {
+            if (!isGameplayActive(sessionGeneration)) return;
+            hostWindow = parameters.receiveWindow;
+            hostLaneCount = parameters.laneCount;
+            lastHostSendNanos = parameters.hostSendNanos;
+            lastControlReceiveNanos = receivedNanos;
+            lastIdleResponseNanos = receivedNanos;
+            sessionId = nextSessionId();
+            nextSequence = 0;
+            highestAcknowledged = SecureProtocol.NO_ACK;
+            clearUnacknowledgedLocked();
+            long now = System.nanoTime();
+            enqueueFrameLocked(TouchSample.ACTION_CANCEL, 0, TouchSample.FRAME_FLAG_SESSION_START,
+                    now, now, ContactSnapshot.NONE);
+            sessionStarted = true;
+            if (activeContactCount > 0) {
+                activePathStartedNanos = now;
+                lastHeartbeatNanos = now;
+                enqueueRetainedSnapshotLocked(now, false);
+            }
+            queueLock.notifyAll();
+        }
+        listener.onHostLaneCountChanged(hostLaneCount);
+        listener.onConnectionChanged(true, "Authenticated " + transportLabel() + " connected");
+    }
+
     private boolean receiveAuthenticated(
             int sessionGeneration,
-            V5NetworkBinding sessionBinding,
-            V5Protocol.Channel sessionChannel,
+            NetworkBinding sessionBinding,
+            SecureProtocol.Channel sessionChannel,
             byte[] bytes,
             DatagramPacket incoming,
-            V5Protocol.RecordHeader header,
+            SecureProtocol.RecordHeader header,
             byte[] plaintext
     ) throws IOException {
         incoming.setLength(bytes.length);
@@ -528,13 +528,13 @@ final class V5Transport implements TouchTransport {
             header.receivedNanos = System.nanoTime();
             sessionChannel.openInto(bytes, incoming.getLength(), header, plaintext);
             return true;
-        } catch (V5Protocol.AuthenticationException ignored) {
+        } catch (SecureProtocol.AuthenticationException ignored) {
             if (diagnostics != null) diagnostics.controlDrops.incrementAndGet(0);
             return false;
-        } catch (V5Protocol.ReplayException ignored) {
+        } catch (SecureProtocol.ReplayException ignored) {
             if (diagnostics != null) diagnostics.controlDrops.incrementAndGet(1);
             return false;
-        } catch (V5Protocol.ProtocolException ignored) {
+        } catch (SecureProtocol.ProtocolException ignored) {
             if (diagnostics != null) diagnostics.controlDrops.incrementAndGet(2);
             // Header corruption is unauthenticated until AEAD succeeds. Drop it
             // silently and never let hostile traffic sustain liveness.
@@ -544,91 +544,41 @@ final class V5Transport implements TouchTransport {
 
     private void handleHostControl(
             int sessionGeneration,
-            V5Protocol.RecordHeader header,
-            ByteBuffer control
+            SecureProtocol.RecordHeader header,
+            byte[] payload,
+            SecureProtocol.HostControl control
     ) throws IOException {
-        if (header.messageType == V5Protocol.HOST_AUTH_ABORT) {
+        if (header.messageType == SecureProtocol.HOST_AUTH_ABORT) {
             // The host already released input; restart now rather than after
             // the 64 ms active or 2 s idle watchdog.
             throw new IOException("Host ended the authenticated session");
         }
-        if (header.flags != 0
-                || header.payloadLength != V5Protocol.CONTROL_PAYLOAD_SIZE) {
+        if (header.flags != 0 || header.payloadLength != SecureProtocol.CONTROL_PAYLOAD_SIZE) {
             throw new IOException("Malformed authenticated host control");
         }
-        control.clear();
-        long window = Integer.toUnsignedLong(control.getInt());
-        int lanes = Byte.toUnsignedInt(control.get());
-        int controlFlags = Byte.toUnsignedInt(control.get());
-        int reserved = Short.toUnsignedInt(control.getShort());
-        long hostSendNanos = control.getLong();
-        if (window < 1 || window > MAX_HOST_WINDOW || lanes != 6
-                || controlFlags != 0 || reserved != 0) {
-            throw new IOException("Invalid authenticated host control values");
+        try {
+            SecureProtocol.decodeHostControl(payload, header.payloadLength, MAX_HOST_WINDOW, control);
+        } catch (SecureProtocol.ProtocolException error) {
+            throw new IOException("Invalid authenticated host control values", error);
         }
-
-        boolean becameReady = false;
         synchronized (queueLock) {
             if (!isGameplayActive(sessionGeneration)) return;
+            if (header.sessionId != sessionId) {
+                throw new IOException("Host control belongs to the wrong session");
+            }
             long receiveNanos = header.receivedNanos;
-            if (header.messageType == V5Protocol.HOST_HELLO) {
-                if (header.sessionId != 0
-                        || header.logicalId != V5Protocol.NO_ACK) {
-                    throw new IOException("Invalid authenticated HELLO");
-                }
-                if (!hostReady) {
-                    hostWindow = (int) window;
-                    hostLaneCount = lanes;
-                    hostReady = true;
-                    lastIdleResponseNanos = receiveNanos;
-                    sessionStarted = false;
-                    sessionId = nextSessionId();
-                    nextSequence = 0;
-                    highestAcknowledged = V5Protocol.NO_ACK;
-                    clearUnacknowledgedLocked();
-                    long now = System.nanoTime();
-                    enqueueFrameLocked(
-                            TouchSample.ACTION_CANCEL,
-                            0,
-                            false,
-                            true,
-                            now,
-                            now,
-                            false,
-                            0,
-                            null,
-                            null,
-                            null,
-                            null,
-                            null,
-                            null
-                    );
-                    // Pipeline the boundary: the host applies sequences in
-                    // order, so reconstruction and live input need not wait a
-                    // round trip for the CANCEL's ACK. Taps in that window are
-                    // now sent instead of collapsing into the retained snapshot.
-                    sessionStarted = true;
-                    if (activeContactCount > 0) {
-                        activePathStartedNanos = now;
-                        lastHeartbeatNanos = now;
-                        enqueueRetainedSnapshotLocked(now);
-                    }
-                    becameReady = true;
-                }
-            } else if (header.messageType == V5Protocol.HOST_ACK) {
-                if (!hostReady || header.sessionId != sessionId) {
-                    throw new IOException("ACK belongs to the wrong V5 session");
-                }
-                if (acknowledgeLocked(header.logicalId, receiveNanos, hostSendNanos)) {
+            if (header.messageType == SecureProtocol.HOST_ACK) {
+                if (acknowledgeLocked(header.logicalId, receiveNanos, control.hostSendNanos)) {
                     lastAcknowledgementProgressNanos = receiveNanos;
                     lastIdleResponseNanos = receiveNanos;
                 }
-            } else if (header.messageType == V5Protocol.HOST_PONG) {
-                if (!sessionStarted || header.sessionId != sessionId
+                markHeldLocked(header.logicalId, control.selectiveAck);
+            } else if (header.messageType == SecureProtocol.HOST_PONG) {
+                if (control.selectiveAck != 0
                         || Long.compareUnsigned(header.logicalId, nextPingId) >= 0) {
                     throw new IOException("Invalid authenticated PONG");
                 }
-                if (lastPongId == V5Protocol.NO_ACK
+                if (lastPongId == SecureProtocol.NO_ACK
                         || Long.compareUnsigned(header.logicalId, lastPongId) > 0) {
                     lastPongId = header.logicalId;
                     lastIdleResponseNanos = receiveNanos;
@@ -636,111 +586,86 @@ final class V5Transport implements TouchTransport {
             } else {
                 throw new IOException("Unexpected authenticated host message");
             }
-            lastHostSendNanos = hostSendNanos;
+            lastHostSendNanos = control.hostSendNanos;
             lastControlReceiveNanos = receiveNanos;
             queueLock.notifyAll();
         }
-        if (becameReady) {
-            listener.onHostLaneCountChanged(hostLaneCount);
-            listener.onConnectionChanged(
-                    true,
-                    "Authenticated V5 over "
-                            + (transport == V5Protocol.TransportKind.WIFI
-                            ? "Wi-Fi / local network"
-                            : "USB tethering")
-                            + " connected"
-            );
+    }
+
+    /** Selective ACK: stop repairing frames the host already holds behind a hole. */
+    private void markHeldLocked(long cumulative, long selectiveAck) {
+        // Bit i reports frame cumulative + 2 + i; NO_ACK (-1) makes that 1 + i.
+        for (long remaining = selectiveAck; remaining != 0; remaining &= remaining - 1) {
+            long sequence = cumulative + 2 + Long.numberOfTrailingZeros(remaining);
+            if (Long.compareUnsigned(sequence, nextSequence) < 0) unacknowledged.markHeld(sequence);
         }
     }
 
     private void writerLoop(int sessionGeneration, CountDownLatch writerReady) {
         Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY);
         writerReady.countDown();
-        byte[] attemptPayload = new byte[MAX_TOUCH_PAYLOAD];
-        ByteBuffer attempt = ByteBuffer.wrap(attemptPayload).order(ByteOrder.LITTLE_ENDIAN);
-        byte[] sendBuffer = new byte[V5Protocol.MAX_DATAGRAM_SIZE];
+        byte[] recordPayload = new byte[SecureProtocol.MAX_DATAGRAM_SIZE];
+        ByteBuffer record = ByteBuffer.wrap(recordPayload).order(ByteOrder.LITTLE_ENDIAN);
+        byte[] sendBuffer = new byte[SecureProtocol.MAX_DATAGRAM_SIZE];
         DatagramPacket outgoing = new DatagramPacket(sendBuffer, 0);
+        BatchDiagnostics batch = new BatchDiagnostics();
         boolean recordWriter = diagnostics != null && diagnostics.recorder.writer.claimed.compareAndSet(false, true);
         if (diagnostics != null && !recordWriter) diagnostics.recorder.writerCoverageUnavailable++;
         try {
             while (isGameplayActive(sessionGeneration)) {
-                V5NetworkBinding sessionBinding;
-                V5Protocol.Channel sessionChannel;
+                NetworkBinding sessionBinding;
+                SecureProtocol.Channel sessionChannel;
                 int payloadLength;
                 int messageType;
                 long frameSession;
-                long sequence;
-                long queuedNanos = 0, ordinal = 0, repairLate = 0, selectedAt = 0;
+                long logicalId;
                 synchronized (queueLock) {
                     if (!isGameplayActive(sessionGeneration)) break;
                     long now = System.nanoTime();
                     maybeEnqueueHeartbeatLocked(now);
                     sessionBinding = binding;
                     sessionChannel = channel;
-                    if (!hostReady || sessionBinding == null || sessionChannel == null) {
+                    if (!sessionStarted || sessionBinding == null || sessionChannel == null) {
                         queueLock.wait();
                         continue;
                     }
-                    Frame pending = unacknowledged.next(now, hostWindow);
                     frameSession = sessionId;
-                    if (pending != null) {
-                        payloadLength = pending.payloadLength;
-                        System.arraycopy(pending.payload, 0, attemptPayload, 0, payloadLength);
-                        attempt.putLong(24, lastHostSendNanos);
-                        attempt.putLong(32, lastControlReceiveNanos);
-                        sequence = pending.sequence;
-                        messageType = V5Protocol.PHONE_TOUCH;
-                        queuedNanos = pending.queuedNanos;
-                        ordinal = pending.sendAttempts;
-                        repairLate = pending.repairLatenessNanos;
-                        selectedAt = now;
-                    } else if (sessionStarted && !hasActiveDataPathLocked()
-                            // The host owns the session only once CANCEL commits.
-                            && highestAcknowledged != V5Protocol.NO_ACK
-                            && now - lastPingNanos >= IDLE_PING_NANOS) {
+                    Frame first = unacknowledged.nextBatch(now, hostWindow,
+                            SecureProtocol.MAX_FRAMES_PER_RECORD, SecureProtocol.MAX_TOUCH_FRAME_BYTES);
+                    if (first != null) {
+                        payloadLength = writeRecordLocked(record, recordWriter ? batch : null, now);
+                        logicalId = first.sequence;
+                        messageType = SecureProtocol.PHONE_TOUCH;
+                    } else if (isPingDueLocked(now)) {
                         payloadLength = 0;
-                        sequence = nextPingId++;
+                        logicalId = nextPingId++;
                         lastPingNanos = now;
-                        messageType = V5Protocol.PHONE_PING;
+                        messageType = SecureProtocol.PHONE_PING;
                     } else {
-                        long delay = unacknowledged.nanosUntilSend(now, hostWindow);
-                        if (sessionStarted && unacknowledged.isEmpty()) {
-                            delay = Math.min(delay, activeContactCount > 0
-                                    ? ACTIVE_HEARTBEAT_NANOS - (now - lastHeartbeatNanos)
-                                    : IDLE_PING_NANOS - (now - lastPingNanos));
-                        }
+                        long delay = writerDelayLocked(now);
                         if (delay == Long.MAX_VALUE) queueLock.wait();
                         else if (delay > 0) TimeUnit.NANOSECONDS.timedWait(queueLock, delay);
                         continue;
                     }
                 }
-                long sendStarted = payloadLength != 0 ? System.nanoTime() : 0;
-                if (payloadLength != 0) attempt.putLong(16, sendStarted);
-                int sendLength;
-                boolean sendFailed = true;
-                try {
-                    sendLength = sessionChannel.sealInto(
-                        messageType, frameSession, sequence, 0,
-                        attemptPayload, payloadLength, sendBuffer
-                    );
-                    outgoing.setData(sendBuffer, 0, sendLength);
-                    sessionBinding.sendToPeer(outgoing);
-                    sendFailed = false;
-                } finally {
-                    if (recordWriter && payloadLength != 0) {
-                        long returned = System.nanoTime();
-                        diagnostics.recorder.writer.offer(DiagnosticRecorder.ATTEMPT, returned, frameSession,
-                                sequence, sendStarted, queuedNanos, ordinal, sendFailed ? 1 : 0,
-                                returned, repairLate, selectedAt, Byte.toUnsignedInt(attempt.get(43)));
+                boolean touch = messageType == SecureProtocol.PHONE_TOUCH;
+                // An idle ping is the only record still sent as a redundant pair here;
+                // touch twins are separate selections so a repair can slot between pairs.
+                for (int copy = 0; copy < (touch ? 1 : INITIAL_SEND_COPIES); copy++) {
+                    long sendStarted = System.nanoTime();
+                    if (touch) record.putLong(0, sendStarted);
+                    boolean sendFailed = true;
+                    try {
+                        int sendLength = sessionChannel.sealInto(messageType, frameSession, logicalId, 0,
+                                recordPayload, payloadLength, sendBuffer);
+                        outgoing.setData(sendBuffer, 0, sendLength);
+                        sessionBinding.sendToPeer(outgoing);
+                        sendFailed = false;
+                    } finally {
+                        if (recordWriter && touch) {
+                            batch.record(diagnostics.recorder.writer, frameSession, sendStarted, sendFailed);
+                        }
                     }
-                }
-                if (messageType == V5Protocol.PHONE_PING) {
-                    sendLength = sessionChannel.sealInto(
-                            messageType, frameSession, sequence, 0,
-                            attemptPayload, payloadLength, sendBuffer
-                    );
-                    outgoing.setData(sendBuffer, 0, sendLength);
-                    sessionBinding.sendToPeer(outgoing);
                 }
             }
         } catch (InterruptedException ignored) {
@@ -752,41 +677,101 @@ final class V5Transport implements TouchTransport {
         }
     }
 
+    /**
+     * Copies the selected batch into one touch record: the per-datagram prefix,
+     * then each frame. Returns the payload length; the send time is set per attempt.
+     * {@code batch} is null when writer diagnostics are off.
+     */
+    private int writeRecordLocked(ByteBuffer record, BatchDiagnostics batch, long selectedAt) {
+        int count = unacknowledged.batchSize();
+        record.clear();
+        record.putLong(0L);
+        record.putLong(lastHostSendNanos);
+        record.putLong(lastControlReceiveNanos);
+        record.put((byte) count);
+        while (record.position() < SecureProtocol.TOUCH_RECORD_PREFIX_SIZE) record.put((byte) 0);
+        if (batch != null) {
+            batch.count = count;
+            batch.selectedAt = selectedAt;
+        }
+        for (int index = 0; index < count; index++) {
+            Frame frame = unacknowledged.batchFrame(index);
+            record.put(frame.payload, 0, frame.payloadLength);
+            if (batch != null) batch.capture(index, frame);
+        }
+        return record.position();
+    }
+
+    private boolean isPingDueLocked(long now) {
+        return !hasActiveDataPathLocked()
+                // The host owns the session only once CANCEL commits.
+                && highestAcknowledged != SecureProtocol.NO_ACK
+                && now - lastPingNanos >= IDLE_PING_NANOS;
+    }
+
+    /** How long the writer may sleep before a repair, heartbeat, or ping is due. */
+    private long writerDelayLocked(long now) {
+        long delay = unacknowledged.nanosUntilSend(now, hostWindow);
+        if (unacknowledged.isEmpty()) {
+            delay = Math.min(delay, activeContactCount > 0
+                    ? ACTIVE_HEARTBEAT_NANOS - (now - lastHeartbeatNanos)
+                    : IDLE_PING_NANOS - (now - lastPingNanos));
+        }
+        return delay;
+    }
+
+    /** Per-frame writer diagnostics for one batch, captured under the queue lock. */
+    private static final class BatchDiagnostics {
+        final long[] sequences = new long[SecureProtocol.MAX_FRAMES_PER_RECORD];
+        final long[] queuedNanos = new long[SecureProtocol.MAX_FRAMES_PER_RECORD];
+        final long[] ordinals = new long[SecureProtocol.MAX_FRAMES_PER_RECORD];
+        final long[] repairLateness = new long[SecureProtocol.MAX_FRAMES_PER_RECORD];
+        final int[] frameFlags = new int[SecureProtocol.MAX_FRAMES_PER_RECORD];
+        int count;
+        long selectedAt;
+
+        void capture(int index, Frame frame) {
+            sequences[index] = frame.sequence;
+            queuedNanos[index] = frame.queuedNanos;
+            ordinals[index] = frame.sendAttempts;
+            repairLateness[index] = frame.repairLatenessNanos;
+            frameFlags[index] = Byte.toUnsignedInt(frame.payload[SecureProtocol.FRAME_FLAGS_OFFSET]);
+        }
+
+        void record(DiagnosticRecorder.Ring writer, long session, long sendStarted, boolean failed) {
+            long returned = System.nanoTime();
+            for (int index = 0; index < count; index++) {
+                writer.offer(DiagnosticRecorder.ATTEMPT, returned, session, sequences[index],
+                        sendStarted, queuedNanos[index], ordinals[index], failed ? 1 : 0,
+                        returned, repairLateness[index], selectedAt, frameFlags[index]);
+            }
+        }
+    }
+
     private void maybeEnqueueHeartbeatLocked(long nowNanos) {
-        if (!hostReady || !sessionStarted || activeContactCount == 0
+        if (!sessionStarted || activeContactCount == 0
                 || !unacknowledged.isEmpty()
                 || nowNanos - lastHeartbeatNanos < ACTIVE_HEARTBEAT_NANOS) {
             return;
         }
         lastHeartbeatNanos = nowNanos;
-        enqueueRetainedSnapshotLocked(nowNanos);
+        // A heartbeat restates held contacts: one copy suffices, and a lost
+        // one is repaired at 2 ms, far inside the host's 32 ms watchdog.
+        enqueueRetainedSnapshotLocked(nowNanos, true);
     }
 
     /** Full-state frame from the latest snapshot: heartbeat and fresh-session reconstruction. */
-    private void enqueueRetainedSnapshotLocked(long nowNanos) {
-        enqueueFrameLocked(
-                TouchSample.ACTION_HEARTBEAT,
-                0,
-                true,
-                false,
-                nowNanos,
-                nowNanos,
-                false,
-                retainedContactCount,
-                retainedPointerIds,
-                retainedX,
-                retainedY,
-                retainedPressure,
-                retainedTouchMajor,
-                retainedTouching
-        );
+    private void enqueueRetainedSnapshotLocked(long nowNanos, boolean singleCopy) {
+        Frame frame = enqueueFrameLocked(TouchSample.ACTION_HEARTBEAT, 0,
+                TouchSample.FRAME_FLAG_LOCKED, nowNanos, nowNanos, retained);
+        if (frame != null) frame.singleCopy = singleCopy;
     }
 
     private boolean acknowledgeLocked(long acknowledgedSequence, long receivedNanos, long ackHostSendNanos) {
-        boolean future = acknowledgedSequence != V5Protocol.NO_ACK
+        boolean future = acknowledgedSequence != SecureProtocol.NO_ACK
                 && Long.compareUnsigned(acknowledgedSequence, nextSequence) >= 0;
-        if (acknowledgedSequence == V5Protocol.NO_ACK
-                || (highestAcknowledged != V5Protocol.NO_ACK
+        if (acknowledgedSequence == SecureProtocol.NO_ACK
+                || (highestAcknowledged != SecureProtocol.NO_ACK
                 && Long.compareUnsigned(acknowledgedSequence, highestAcknowledged) <= 0)
                 || Long.compareUnsigned(acknowledgedSequence, nextSequence) >= 0) {
             diagnosticAckLocked(acknowledgedSequence, receivedNanos, future ? 2 : 0, ackHostSendNanos);
@@ -812,7 +797,7 @@ final class V5Transport implements TouchTransport {
         boolean overflowed = false;
         int staleFrames = 0;
         synchronized (queueLock) {
-            if (!isGameplayActive(sessionGeneration) || !hostReady) return;
+            if (!isGameplayActive(sessionGeneration) || !sessionStarted) return;
             long now = System.nanoTime();
             boolean active = hasActiveDataPathLocked();
             backlogExpired = gameplayBacklogExpiredLocked(now);
@@ -852,7 +837,7 @@ final class V5Transport implements TouchTransport {
                 checkHostTimeout(sessionGeneration);
                 long now = System.nanoTime();
                 if (now - lastInterfaceCheck >= INTERFACE_REVALIDATE_NANOS) {
-                    V5NetworkBinding current = binding;
+                    NetworkBinding current = binding;
                     if (current != null && !current.revalidate()) {
                         failGameplay(sessionGeneration, new IOException("Selected network interface changed"));
                         return;
@@ -869,12 +854,8 @@ final class V5Transport implements TouchTransport {
     private void pairingLoop(int pairGeneration, PairingListener callback) {
         CredentialStore.Identity identity = null;
         try {
-            callback.onPairingStatus("Opening selected "
-                    + (transport == V5Protocol.TransportKind.WIFI
-                    ? "Wi-Fi / local network"
-                    : "USB tether")
-                    + " interface");
-            V5NetworkBinding pairBinding = V5NetworkBinding.open(context, transport);
+            callback.onPairingStatus("Opening selected " + transportLabel() + " interface");
+            NetworkBinding pairBinding = NetworkBinding.open(context, transport);
             if (!installBinding(pairGeneration, pairBinding)) return;
             identity = credentials.loadOrCreate();
             runInitialPairing(pairGeneration, pairBinding, identity, callback);
@@ -885,7 +866,7 @@ final class V5Transport implements TouchTransport {
             }
         } catch (Exception error) {
             if (closeSession(pairGeneration)) {
-                Log.e(TAG, "V5 pairing failed", error);
+                Log.e(TAG, "Secure pairing failed", error);
                 callback.onPairingFailed(safePairingMessage(error));
             }
         } finally {
@@ -895,7 +876,7 @@ final class V5Transport implements TouchTransport {
 
     private void runInitialPairing(
             int pairGeneration,
-            V5NetworkBinding pairBinding,
+            NetworkBinding pairBinding,
             CredentialStore.Identity identity,
             PairingListener callback
     ) throws Exception {
@@ -910,33 +891,33 @@ final class V5Transport implements TouchTransport {
         int[] expectedPattern = null;
         random.nextBytes(exchangeId);
         try {
-        byte[] probe = V5Protocol.encodePairEnvelope(
-                V5Protocol.PAIR_PROBE,
+        byte[] probe = SecureProtocol.encodePairEnvelope(
+                SecureProtocol.PAIR_PROBE,
                 exchangeId,
                 0,
                 transport,
                 new byte[0]
         );
         callback.onPairingStatus("Waiting for the host Pair window");
-        V5Protocol.PairEnvelope offer = waitForPairEnvelope(
+        SecureProtocol.PairEnvelope offer = waitForPairEnvelope(
                 pairGeneration,
                 pairBinding,
                 pairingDeadline,
                 pairingDeadline,
                 exchangeId,
-                V5Protocol.PAIR_OFFER,
+                SecureProtocol.PAIR_OFFER,
                 1,
                 probe,
                 true
         );
 
         HandshakeState handshake = new HandshakeState(XX_NAME, HandshakeState.RESPONDER);
-        byte[] handshakeBuffer = new byte[V5Protocol.MAX_DATAGRAM_SIZE];
-        byte[] payloadBuffer = new byte[V5Protocol.MAX_DATAGRAM_SIZE];
-        V5Protocol.Channel pairChannel;
+        byte[] handshakeBuffer = new byte[SecureProtocol.MAX_DATAGRAM_SIZE];
+        byte[] payloadBuffer = new byte[SecureProtocol.MAX_DATAGRAM_SIZE];
+        SecureProtocol.Channel pairChannel;
         try {
             handshake.getLocalKeyPair().setPrivateKey(identity.privateKey, 0);
-            byte[] prologue = V5Protocol.prologue(transport, exchangeId);
+            byte[] prologue = SecureProtocol.prologue(transport, exchangeId);
             handshake.setPrologue(prologue, 0, prologue.length);
             Arrays.fill(prologue, (byte) 0);
             handshake.start();
@@ -955,21 +936,21 @@ final class V5Transport implements TouchTransport {
                     0,
                     0
             );
-            byte[] messageTwo = V5Protocol.encodePairEnvelope(
-                    V5Protocol.PAIR_CONTINUE,
+            byte[] messageTwo = SecureProtocol.encodePairEnvelope(
+                    SecureProtocol.PAIR_CONTINUE,
                     exchangeId,
                     2,
                     transport,
                     Arrays.copyOf(handshakeBuffer, messageTwoLength)
             );
             sendPlainRedundant(pairBinding, messageTwo);
-            V5Protocol.PairEnvelope messageThree = waitForPairEnvelope(
+            SecureProtocol.PairEnvelope messageThree = waitForPairEnvelope(
                     pairGeneration,
                     pairBinding,
                     pairingDeadline,
                     System.nanoTime() + HANDSHAKE_TIMEOUT_NANOS,
                     exchangeId,
-                    V5Protocol.PAIR_CONTINUE,
+                    SecureProtocol.PAIR_CONTINUE,
                     3,
                     messageTwo,
                     false
@@ -986,7 +967,7 @@ final class V5Transport implements TouchTransport {
             }
             handshake.getRemotePublicKey().getPublicKey(hostPublicKey, 0);
             handshakeHash = handshake.getHandshakeHash().clone();
-            pairChannel = new V5Protocol.Channel(handshake.split(), handshakeHash);
+            pairChannel = new SecureProtocol.Channel(handshake.split(), handshakeHash);
         } finally {
             handshake.destroy();
             Arrays.fill(handshakeBuffer, (byte) 0);
@@ -998,22 +979,22 @@ final class V5Transport implements TouchTransport {
 
         phoneRandom = new byte[32];
         random.nextBytes(phoneRandom);
-        phoneCommit = V5Protocol.sasCommit(1, handshakeHash, phoneRandom);
+        phoneCommit = SecureProtocol.sasCommit(1, handshakeHash, phoneRandom);
         sendRecordRedundant(
                 pairBinding,
                 pairChannel,
-                V5Protocol.PHONE_SAS_COMMITMENT,
+                SecureProtocol.PHONE_SAS_COMMITMENT,
                 0,
                 0,
                 phoneCommit
         );
-        V5Protocol.OpenedRecord hostCommitRecord = waitForPairRecord(
+        SecureProtocol.OpenedRecord hostCommitRecord = waitForPairRecord(
                 pairGeneration,
                 pairBinding,
                 pairChannel,
                 pairingDeadline,
-                V5Protocol.HOST_SAS_COMMITMENT,
-                V5Protocol.PHONE_SAS_COMMITMENT,
+                SecureProtocol.HOST_SAS_COMMITMENT,
+                SecureProtocol.PHONE_SAS_COMMITMENT,
                 phoneCommit
         );
         requirePairRecord(hostCommitRecord, 32);
@@ -1021,22 +1002,22 @@ final class V5Transport implements TouchTransport {
         sendRecordRedundant(
                 pairBinding,
                 pairChannel,
-                V5Protocol.PHONE_SAS_REVEAL,
+                SecureProtocol.PHONE_SAS_REVEAL,
                 0,
                 0,
                 phoneRandom
         );
-        V5Protocol.OpenedRecord hostRevealRecord = waitForPairRecord(
+        SecureProtocol.OpenedRecord hostRevealRecord = waitForPairRecord(
                 pairGeneration,
                 pairBinding,
                 pairChannel,
                 pairingDeadline,
-                V5Protocol.HOST_SAS_REVEAL,
-                V5Protocol.PHONE_SAS_REVEAL,
+                SecureProtocol.HOST_SAS_REVEAL,
+                SecureProtocol.PHONE_SAS_REVEAL,
                 phoneRandom
         );
         requirePairRecord(hostRevealRecord, 32);
-        expectedHostCommit = V5Protocol.sasCommit(
+        expectedHostCommit = SecureProtocol.sasCommit(
                 2,
                 handshakeHash,
                 hostRevealRecord.payload
@@ -1045,7 +1026,7 @@ final class V5Transport implements TouchTransport {
             sendAuthenticatedAbort(pairBinding, pairChannel, 2);
             throw new ComparisonException();
         }
-        expectedPattern = V5Protocol.sasPattern(V5Protocol.sasDigest(
+        expectedPattern = SecureProtocol.sasPattern(SecureProtocol.sasDigest(
                 handshakeHash,
                 phoneRandom,
                 hostRevealRecord.payload
@@ -1058,9 +1039,9 @@ final class V5Transport implements TouchTransport {
         boolean patternConfirmed = false;
         long lastConfirmSend = 0;
         long lastInterfaceCheck = System.nanoTime();
-        V5SendQueue repairs = new V5SendQueue(MAX_HOST_WINDOW, 32);
+        SendQueue repairs = new SendQueue(MAX_HOST_WINDOW, 32);
         HashSet<Long> qualitySeen = new HashSet<>();
-        byte[] incomingBytes = new byte[V5Protocol.MAX_DATAGRAM_SIZE];
+        byte[] incomingBytes = new byte[SecureProtocol.MAX_DATAGRAM_SIZE];
         DatagramPacket incoming = new DatagramPacket(incomingBytes, incomingBytes.length);
         while (isPairingActive(pairGeneration) && System.nanoTime() < pairingDeadline) {
             long now = System.nanoTime();
@@ -1086,7 +1067,7 @@ final class V5Transport implements TouchTransport {
                 sendRecordRedundant(
                         pairBinding,
                         pairChannel,
-                        V5Protocol.PHONE_PAIR_CONFIRM,
+                        SecureProtocol.PHONE_PAIR_CONFIRM,
                         0,
                         0,
                         new byte[0]
@@ -1097,7 +1078,7 @@ final class V5Transport implements TouchTransport {
                 sendRecordRedundant(
                         pairBinding,
                         pairChannel,
-                        V5Protocol.PHONE_PAIR_CONFIRM,
+                        SecureProtocol.PHONE_PAIR_CONFIRM,
                         0,
                         0,
                         new byte[0]
@@ -1115,22 +1096,22 @@ final class V5Transport implements TouchTransport {
             if (!pairBinding.isPinnedPeer((InetSocketAddress) incoming.getSocketAddress())) {
                 continue;
             }
-            V5Protocol.OpenedRecord record;
+            SecureProtocol.OpenedRecord record;
             try {
                 record = pairChannel.open(incomingBytes, incoming.getLength());
-            } catch (V5Protocol.AuthenticationException
-                     | V5Protocol.ReplayException ignored) {
+            } catch (SecureProtocol.AuthenticationException
+                     | SecureProtocol.ReplayException ignored) {
                 continue;
-            } catch (V5Protocol.ProtocolException ignored) {
+            } catch (SecureProtocol.ProtocolException ignored) {
                 continue;
             }
             if (record.header.sessionId != 0) {
                 throw new IOException("Pairing record used a gameplay session");
             }
-            if (record.header.messageType == V5Protocol.HOST_QUALITY_PROBE) {
-                if (transport != V5Protocol.TransportKind.WIFI
+            if (record.header.messageType == SecureProtocol.HOST_QUALITY_PROBE) {
+                if (transport != SecureProtocol.TransportKind.WIFI
                         || record.payload.length != 8
-                        || (record.header.flags & ~V5Protocol.QUALITY_REPAIR_ONLY) != 0) {
+                        || (record.header.flags & ~SecureProtocol.QUALITY_REPAIR_ONLY) != 0) {
                     throw new IOException("Malformed authenticated quality probe");
                 }
                 long received = System.nanoTime();
@@ -1138,7 +1119,7 @@ final class V5Transport implements TouchTransport {
                 long hostSend = ByteBuffer.wrap(record.payload)
                         .order(ByteOrder.LITTLE_ENDIAN)
                         .getLong();
-                boolean repairOnly = (record.header.flags & V5Protocol.QUALITY_REPAIR_ONLY) != 0;
+                boolean repairOnly = (record.header.flags & SecureProtocol.QUALITY_REPAIR_ONLY) != 0;
                 Frame quality = repairOnly ? repairs.add(record.header.logicalId, 32, received)
                         : new Frame(32);
                 if (quality == null) throw new IOException("Quality probe queue overflowed");
@@ -1151,7 +1132,7 @@ final class V5Transport implements TouchTransport {
                 } else {
                     sendQualityReply(pairBinding, pairChannel, quality, false);
                 }
-            } else if (record.header.messageType == V5Protocol.HOST_PAIR_COMPLETE) {
+            } else if (record.header.messageType == SecureProtocol.HOST_PAIR_COMPLETE) {
                 requirePairRecord(record, 0);
                 if (!patternConfirmed) {
                     throw new IOException("Host completed pairing before phone confirmation");
@@ -1159,9 +1140,9 @@ final class V5Transport implements TouchTransport {
                 credentials.savePairedHost(hostPublicKey);
                 callback.onQuality(currentSignalSummary());
                 return;
-            } else if (record.header.messageType == V5Protocol.HOST_AUTH_ABORT) {
+            } else if (record.header.messageType == SecureProtocol.HOST_AUTH_ABORT) {
                 throw new IOException("Host cancelled pairing");
-            } else if (record.header.messageType == V5Protocol.HOST_SAS_REVEAL) {
+            } else if (record.header.messageType == SecureProtocol.HOST_SAS_REVEAL) {
                 requirePairRecord(record, 32);
             } else {
                 throw new IOException("Unexpected authenticated pairing record");
@@ -1183,9 +1164,9 @@ final class V5Transport implements TouchTransport {
         }
     }
 
-    private V5Protocol.PairEnvelope waitForPairEnvelope(
+    private SecureProtocol.PairEnvelope waitForPairEnvelope(
             int pairGeneration,
-            V5NetworkBinding pairBinding,
+            NetworkBinding pairBinding,
             long pairingDeadline,
             long stepDeadline,
             byte[] exchangeId,
@@ -1197,7 +1178,7 @@ final class V5Transport implements TouchTransport {
         long deadline = Math.min(pairingDeadline, stepDeadline);
         long nextSend = 0;
         long lastInterfaceCheck = System.nanoTime();
-        byte[] bytes = new byte[V5Protocol.MAX_DATAGRAM_SIZE];
+        byte[] bytes = new byte[SecureProtocol.MAX_DATAGRAM_SIZE];
         DatagramPacket incoming = new DatagramPacket(bytes, bytes.length);
         while (isPairingActive(pairGeneration) && System.nanoTime() < deadline) {
             long now = System.nanoTime();
@@ -1217,10 +1198,10 @@ final class V5Transport implements TouchTransport {
                 continue;
             }
             InetSocketAddress source = (InetSocketAddress) incoming.getSocketAddress();
-            V5Protocol.PairEnvelope envelope;
+            SecureProtocol.PairEnvelope envelope;
             try {
-                envelope = V5Protocol.decodePairEnvelope(bytes, incoming.getLength());
-            } catch (V5Protocol.ProtocolException ignored) {
+                envelope = SecureProtocol.decodePairEnvelope(bytes, incoming.getLength());
+            } catch (SecureProtocol.ProtocolException ignored) {
                 continue;
             }
             if (envelope.transport != transport
@@ -1235,7 +1216,7 @@ final class V5Transport implements TouchTransport {
             } else if (!pairBinding.isPinnedPeer(source)) {
                 continue;
             }
-            if (envelope.kind == V5Protocol.PAIR_ABORT) {
+            if (envelope.kind == SecureProtocol.PAIR_ABORT) {
                 throw new IOException("Host cancelled pairing");
             }
             if (envelope.kind == expectedKind && envelope.step == expectedStep) {
@@ -1245,10 +1226,10 @@ final class V5Transport implements TouchTransport {
         throw new IOException("Noise pairing handshake timed out");
     }
 
-    private V5Protocol.OpenedRecord waitForPairRecord(
+    private SecureProtocol.OpenedRecord waitForPairRecord(
             int pairGeneration,
-            V5NetworkBinding pairBinding,
-            V5Protocol.Channel pairChannel,
+            NetworkBinding pairBinding,
+            SecureProtocol.Channel pairChannel,
             long deadline,
             int expectedType,
             int retryType,
@@ -1256,7 +1237,7 @@ final class V5Transport implements TouchTransport {
     ) throws Exception {
         long nextRetry = System.nanoTime() + APPLICATION_RETRY_NANOS;
         long lastInterfaceCheck = System.nanoTime();
-        byte[] bytes = new byte[V5Protocol.MAX_DATAGRAM_SIZE];
+        byte[] bytes = new byte[SecureProtocol.MAX_DATAGRAM_SIZE];
         DatagramPacket incoming = new DatagramPacket(bytes, bytes.length);
         while (isPairingActive(pairGeneration) && System.nanoTime() < deadline) {
             long now = System.nanoTime();
@@ -1284,16 +1265,16 @@ final class V5Transport implements TouchTransport {
             if (!pairBinding.isPinnedPeer((InetSocketAddress) incoming.getSocketAddress())) {
                 continue;
             }
-            V5Protocol.OpenedRecord record;
+            SecureProtocol.OpenedRecord record;
             try {
                 record = pairChannel.open(bytes, incoming.getLength());
-            } catch (V5Protocol.AuthenticationException
-                     | V5Protocol.ReplayException ignored) {
+            } catch (SecureProtocol.AuthenticationException
+                     | SecureProtocol.ReplayException ignored) {
                 continue;
-            } catch (V5Protocol.ProtocolException ignored) {
+            } catch (SecureProtocol.ProtocolException ignored) {
                 continue;
             }
-            if (record.header.messageType == V5Protocol.HOST_AUTH_ABORT) {
+            if (record.header.messageType == SecureProtocol.HOST_AUTH_ABORT) {
                 throw new IOException("Host cancelled pairing");
             }
             if (record.header.messageType == expectedType) return record;
@@ -1301,7 +1282,7 @@ final class V5Transport implements TouchTransport {
         throw new IOException("Authenticated pairing step timed out");
     }
 
-    private static void requireCurrentPairingBinding(V5NetworkBinding pairBinding)
+    private static void requireCurrentPairingBinding(NetworkBinding pairBinding)
             throws IOException {
         if (!pairBinding.revalidate()) {
             throw new IOException("Selected network interface changed during pairing");
@@ -1309,8 +1290,8 @@ final class V5Transport implements TouchTransport {
     }
 
     private void sendQualityReply(
-            V5NetworkBinding pairBinding,
-            V5Protocol.Channel pairChannel,
+            NetworkBinding pairBinding,
+            SecureProtocol.Channel pairChannel,
             Frame quality,
             boolean repairOnly
     ) throws Exception {
@@ -1325,7 +1306,7 @@ final class V5Transport implements TouchTransport {
         for (int copy = 0; copy < (repairOnly ? 1 : INITIAL_SEND_COPIES); copy++) {
             reply.putLong(16, System.nanoTime());
             byte[] encrypted = pairChannel.seal(
-                    V5Protocol.PHONE_QUALITY_REPLY,
+                    SecureProtocol.PHONE_QUALITY_REPLY,
                     0,
                     quality.sequence,
                     0,
@@ -1336,7 +1317,7 @@ final class V5Transport implements TouchTransport {
         Arrays.fill(payload, (byte) 0);
     }
 
-    private static void requirePairRecord(V5Protocol.OpenedRecord record, int payloadLength)
+    private static void requirePairRecord(SecureProtocol.OpenedRecord record, int payloadLength)
             throws IOException {
         if (record.header.sessionId != 0
                 || record.header.logicalId != 0
@@ -1346,15 +1327,15 @@ final class V5Transport implements TouchTransport {
         }
     }
 
-    private void sendPlainRedundant(V5NetworkBinding pairBinding, byte[] bytes)
+    private void sendPlainRedundant(NetworkBinding pairBinding, byte[] bytes)
             throws IOException {
         pairBinding.sendToPeer(bytes);
         pairBinding.sendToPeer(bytes);
     }
 
     private void sendRecordRedundant(
-            V5NetworkBinding pairBinding,
-            V5Protocol.Channel pairChannel,
+            NetworkBinding pairBinding,
+            SecureProtocol.Channel pairChannel,
             int messageType,
             long logicalId,
             long flags,
@@ -1372,8 +1353,8 @@ final class V5Transport implements TouchTransport {
     }
 
     private void sendAuthenticatedAbort(
-            V5NetworkBinding pairBinding,
-            V5Protocol.Channel pairChannel,
+            NetworkBinding pairBinding,
+            SecureProtocol.Channel pairChannel,
             int reason
     ) {
         byte[] payload = ByteBuffer.allocate(2)
@@ -1384,7 +1365,7 @@ final class V5Transport implements TouchTransport {
             sendRecordRedundant(
                     pairBinding,
                     pairChannel,
-                    V5Protocol.PHONE_AUTH_ABORT,
+                    SecureProtocol.PHONE_AUTH_ABORT,
                     0,
                     0,
                     payload
@@ -1397,14 +1378,14 @@ final class V5Transport implements TouchTransport {
     }
 
     private void sendAbortBestEffort(int reason) {
-        V5NetworkBinding currentBinding = binding;
-        V5Protocol.Channel currentChannel = channel;
+        NetworkBinding currentBinding = binding;
+        SecureProtocol.Channel currentChannel = channel;
         if (currentBinding != null && currentChannel != null) {
             sendAuthenticatedAbort(currentBinding, currentChannel, reason);
         }
     }
 
-    private boolean installBinding(int expectedGeneration, V5NetworkBinding next) {
+    private boolean installBinding(int expectedGeneration, NetworkBinding next) {
         synchronized (lifecycleLock) {
             if (!isActive(expectedGeneration)) {
                 next.close();
@@ -1415,7 +1396,7 @@ final class V5Transport implements TouchTransport {
         }
     }
 
-    private boolean installChannel(int expectedGeneration, V5Protocol.Channel next) {
+    private boolean installChannel(int expectedGeneration, SecureProtocol.Channel next) {
         synchronized (lifecycleLock) {
             if (!isActive(expectedGeneration)) {
                 next.close();
@@ -1432,7 +1413,7 @@ final class V5Transport implements TouchTransport {
     private void failGameplay(int sessionGeneration, Exception error) {
         if (!closeInternal(sessionGeneration, true, error)) return;
         listener.onConnectionChanged(false, "Authenticated "
-                + (transport == V5Protocol.TransportKind.WIFI ? "Wi-Fi" : "USB")
+                + (transport == SecureProtocol.TransportKind.WIFI ? "Wi-Fi" : "USB")
                 + " session lost; restarting");
     }
 
@@ -1475,6 +1456,10 @@ final class V5Transport implements TouchTransport {
         lastHost = null;
     }
 
+    private String transportLabel() {
+        return transport == SecureProtocol.TransportKind.WIFI ? "Wi-Fi / local network" : "USB tethering";
+    }
+
     static long nextRememberedRetry(long currentNanos) {
         return Math.min(DISCOVERY_INTERVAL_NANOS, currentNanos * 2);
     }
@@ -1488,8 +1473,8 @@ final class V5Transport implements TouchTransport {
         Thread previousWriter;
         Thread previousWatchdog;
         Thread previousPairing;
-        V5NetworkBinding previousBinding;
-        V5Protocol.Channel previousChannel;
+        NetworkBinding previousBinding;
+        SecureProtocol.Channel previousChannel;
         synchronized (lifecycleLock) {
             if (requireMatch && !isActive(expectedGeneration)) return false;
             running = false;
@@ -1532,7 +1517,7 @@ final class V5Transport implements TouchTransport {
                     previousBinding.close();
                     previousChannel.close();
                 }
-            }, "UDP5 authenticated stop");
+            }, "Secure stop");
             cleanup.setDaemon(true);
             cleanup.start();
         } else {
@@ -1548,23 +1533,22 @@ final class V5Transport implements TouchTransport {
 
     private void resetSessionStateLocked() {
         clearUnacknowledgedLocked();
-        hostReady = false;
         sessionStarted = false;
         hostWindow = DEFAULT_HOST_WINDOW;
         hostLaneCount = 6;
         sessionId = 0;
         nextSequence = 0;
-        highestAcknowledged = V5Protocol.NO_ACK;
+        highestAcknowledged = SecureProtocol.NO_ACK;
         lastHeartbeatNanos = 0;
         lastPingNanos = 0;
         nextPingId = 0;
-        lastPongId = V5Protocol.NO_ACK;
+        lastPongId = SecureProtocol.NO_ACK;
         lastIdleResponseNanos = 0;
         lastHostSendNanos = 0;
         lastControlReceiveNanos = 0;
         lastAcknowledgementProgressNanos = 0;
         activePathStartedNanos = 0;
-        activeContactCount = countActiveContacts(retainedTouching, retainedContactCount);
+        activeContactCount = retained.activeCount();
         queueOverflowed = false;
         clearUnacknowledgedLocked();
     }
@@ -1604,15 +1588,15 @@ final class V5Transport implements TouchTransport {
         unacknowledged.clear();
     }
 
-    private static long diagnosticFlags(int action, boolean start, boolean historical) {
+    private static long diagnosticFlags(int action, int frameFlags) {
+        boolean start = (frameFlags & TouchSample.FRAME_FLAG_SESSION_START) != 0;
+        boolean historical = (frameFlags & TouchSample.FRAME_FLAG_HISTORICAL) != 0;
         return (start ? 8 : action == TouchSample.ACTION_HEARTBEAT ? 4 : 1) | (historical ? 2 : 0);
     }
 
     private static long diagnosticFlags(Frame frame) {
-        int flags = Byte.toUnsignedInt(frame.writer.get(43));
-        return diagnosticFlags(Byte.toUnsignedInt(frame.writer.get(40)),
-                (flags & TouchSample.FRAME_FLAG_SESSION_START) != 0,
-                (flags & TouchSample.FRAME_FLAG_HISTORICAL) != 0);
+        return diagnosticFlags(Byte.toUnsignedInt(frame.payload[SecureProtocol.FRAME_ACTION_OFFSET]),
+                Byte.toUnsignedInt(frame.payload[SecureProtocol.FRAME_FLAGS_OFFSET]));
     }
 
     private void diagnosticAckLocked(long sequence, long now, int progress, long hostSend) {
@@ -1639,25 +1623,6 @@ final class V5Transport implements TouchTransport {
                 frame.sendAttempts, unacknowledged.size(), acknowledged);
     }
 
-    private void retainContactsLocked(
-            int contactCount,
-            int[] pointerIds,
-            float[] x,
-            float[] y,
-            float[] pressure,
-            float[] touchMajor,
-            boolean[] touching
-    ) {
-        retainedContactCount = contactCount;
-        if (contactCount == 0) return;
-        System.arraycopy(pointerIds, 0, retainedPointerIds, 0, contactCount);
-        System.arraycopy(x, 0, retainedX, 0, contactCount);
-        System.arraycopy(y, 0, retainedY, 0, contactCount);
-        System.arraycopy(pressure, 0, retainedPressure, 0, contactCount);
-        System.arraycopy(touchMajor, 0, retainedTouchMajor, 0, contactCount);
-        System.arraycopy(touching, 0, retainedTouching, 0, contactCount);
-    }
-
     private long nextSessionId() {
         long candidate;
         do {
@@ -1667,7 +1632,7 @@ final class V5Transport implements TouchTransport {
     }
 
     private SignalInfo currentSignal() {
-        if (transport != V5Protocol.TransportKind.WIFI || wifiManager == null) {
+        if (transport != SecureProtocol.TransportKind.WIFI || wifiManager == null) {
             return SignalInfo.UNAVAILABLE;
         }
         try {
@@ -1689,7 +1654,7 @@ final class V5Transport implements TouchTransport {
     private String currentSignalSummary() {
         SignalInfo signal = currentSignal();
         if (signal.level < 0) {
-            return transport == V5Protocol.TransportKind.WIFI
+            return transport == SecureProtocol.TransportKind.WIFI
                     ? "Wi-Fi signal unavailable; path timing still measured by the host"
                     : "USB selected; Wi-Fi signal measurement does not apply";
         }
@@ -1723,15 +1688,6 @@ final class V5Transport implements TouchTransport {
         return Math.round(clamped * 65_535f);
     }
 
-    private static int countActiveContacts(boolean[] touching, int contactCount) {
-        if (touching == null) return 0;
-        int active = 0;
-        for (int index = 0; index < contactCount; index++) {
-            if (touching[index]) active++;
-        }
-        return active;
-    }
-
     private static void zeroPairingSecrets(
             byte[] exchangeId,
             byte[] hostPublicKey,
@@ -1754,6 +1710,39 @@ final class V5Transport implements TouchTransport {
 
     private static void zero(byte[] bytes) {
         if (bytes != null) Arrays.fill(bytes, (byte) 0);
+    }
+
+    /** One complete simultaneous contact snapshot, copied without allocating. */
+    private static final class ContactSnapshot {
+        static final ContactSnapshot NONE = new ContactSnapshot();
+
+        final int[] pointerIds = new int[TouchSample.MAX_CONTACTS];
+        final float[] x = new float[TouchSample.MAX_CONTACTS];
+        final float[] y = new float[TouchSample.MAX_CONTACTS];
+        final float[] pressure = new float[TouchSample.MAX_CONTACTS];
+        final float[] touchMajor = new float[TouchSample.MAX_CONTACTS];
+        final boolean[] touching = new boolean[TouchSample.MAX_CONTACTS];
+        int count;
+
+        void copyFrom(int contactCount, int[] pointerIds, float[] x, float[] y,
+                      float[] pressure, float[] touchMajor, boolean[] touching) {
+            count = contactCount;
+            if (contactCount == 0) return;
+            System.arraycopy(pointerIds, 0, this.pointerIds, 0, contactCount);
+            System.arraycopy(x, 0, this.x, 0, contactCount);
+            System.arraycopy(y, 0, this.y, 0, contactCount);
+            System.arraycopy(pressure, 0, this.pressure, 0, contactCount);
+            System.arraycopy(touchMajor, 0, this.touchMajor, 0, contactCount);
+            System.arraycopy(touching, 0, this.touching, 0, contactCount);
+        }
+
+        int activeCount() {
+            int active = 0;
+            for (int index = 0; index < count; index++) {
+                if (touching[index]) active++;
+            }
+            return active;
+        }
     }
 
     private static final class SignalInfo {

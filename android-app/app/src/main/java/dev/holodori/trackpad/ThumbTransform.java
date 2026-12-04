@@ -25,19 +25,27 @@ final class ThumbTransform {
         return physicalX > leftEnd(gap) && physicalX < rightStart(gap);
     }
 
+    /** Half-width of the logical span the physical gap is compressed into. */
+    static final float BRIDGE_HALF_SPAN = 0.001f;
+
     /**
-     * Maps a pointer that already owns a cluster. The flat center bridge is
-     * continuous and non-decreasing, so a lane-3 to lane-4 crossing cannot
-     * disappear even when Android reports only the far side of the gap.
+     * Maps a pointer that already owns a cluster. Each piece is linear and the
+     * whole map is continuous and strictly increasing, so a lane-3 to lane-4
+     * crossing cannot disappear even when Android reports only the far side
+     * of the gap. The gap is compressed into a narrow logical span centered
+     * on 0.5, so the 3/4 boundary sits at the physical gap midpoint and both
+     * slide directions switch lanes at the same place.
      */
     static float mapCapturedX(float physicalX, float gap) {
         float left = leftEnd(gap);
         float right = rightStart(gap);
-        if (physicalX <= left) {
-            return Math.min(0.499999f, physicalX * 0.5f / left);
+        float bridgeLeft = 0.5f - BRIDGE_HALF_SPAN;
+        float bridgeRight = 0.5f + BRIDGE_HALF_SPAN;
+        if (physicalX <= left) return physicalX * bridgeLeft / left;
+        if (physicalX >= right) {
+            return bridgeRight + (physicalX - right) * (1f - bridgeRight) / (1f - right);
         }
-        if (physicalX >= right) return 0.5f + (physicalX - right) * 0.5f / (1f - right);
-        return 0.5f;
+        return bridgeLeft + (physicalX - left) * (bridgeRight - bridgeLeft) / (right - left);
     }
 
     static int laneAtPhysicalX(float physicalX, float gap) {

@@ -24,6 +24,24 @@ public final class ThumbTransformTest {
     }
 
     @Test
+    public void bothSlideDirectionsSwitchCenterLanesAtTheGapMidpoint() {
+        for (float gap : new float[] {ThumbTransform.MIN_GAP, 0.14f, ThumbTransform.MAX_GAP}) {
+            float left = ThumbTransform.leftEnd(gap);
+            float right = ThumbTransform.rightStart(gap);
+            // The host quantizes X to 1/10,000 and floors x * 6 into a lane.
+            assertEquals(3, hostLane(ThumbTransform.mapCapturedX(left, gap)));
+            assertEquals(3, hostLane(ThumbTransform.mapCapturedX(0.5f - gap * 0.05f, gap)));
+            assertEquals(4, hostLane(ThumbTransform.mapCapturedX(0.5f + gap * 0.05f, gap)));
+            assertEquals(4, hostLane(ThumbTransform.mapCapturedX(right, gap)));
+        }
+    }
+
+    private static int hostLane(float logicalX) {
+        float quantized = Math.round(logicalX * 10_000f) / 10_000f;
+        return Math.min(5, (int) Math.floor(quantized * 6f)) + 1;
+    }
+
+    @Test
     public void newGapDownOwnsNoLaneButClustersKeepAllSix() {
         float gap = 0.14f;
         assertEquals(0, ThumbTransform.laneAtPhysicalX(0.5f, gap));

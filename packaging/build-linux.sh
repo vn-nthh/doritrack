@@ -140,7 +140,7 @@ echo "== Building native-host (release) =="
     cargo test --locked --all-targets
     cargo clippy --locked --all-targets -- -D warnings
     cargo test --locked --release --lib network::tests::loopback_fault_recovery_stays_inside_one_120_hz_frame -- --ignored --exact
-    cargo test --locked --release --lib v5_host::gameplay_tests::production_loopback_latency -- --ignored --exact --nocapture --test-threads=1
+    cargo test --locked --release --lib secure_host::gameplay_tests::production_loopback_latency -- --ignored --exact --nocapture --test-threads=1
     cargo build --locked --release
 )
 
@@ -170,7 +170,7 @@ if [[ "${BUILD_ANDROID}" -eq 1 ]]; then
             JAVA_HOME="${JAVA_HOME_ARG}" ANDROID_HOME="${ANDROID_SDK}" ANDROID_SDK_ROOT="${ANDROID_SDK}" \
                 ./gradlew --no-daemon \
                 -PholodoriVersionName="${VERSION}" \
-                -PholodoriVersionCode=42 \
+                -PholodoriVersionCode=44 \
                 requireReleaseSigning clean testDebugUnitTest assembleDebug assembleRelease lintDebug lintRelease
         )
         APK_SRC="${ANDROID_DIR}/app/build/outputs/apk/release/app-release.apk"
@@ -200,22 +200,15 @@ cp "${TAURI_RELEASE}/holodori-usb-controller" "${BUNDLE_DIR}/HolodoriUsbControll
 cp "${PROJECT_ROOT}/packaging/experimental/README-linux.txt" "${BUNDLE_DIR}/README.txt"
 cp "${PROJECT_ROOT}/packaging/experimental/run-keys.sh" "${BUNDLE_DIR}/"
 chmod +x "${LINUX_DIR}/holodori-native-host" "${BUNDLE_DIR}/HolodoriUsbController" "${BUNDLE_DIR}/run-keys.sh"
-cp "${PROJECT_ROOT}/EXPERIMENTAL_ARCHITECTURE.md" "${DOCS_DIR}/"
-cp "${PROJECT_ROOT}/LINUX_SETUP.md" "${DOCS_DIR}/"
-cp "${PROJECT_ROOT}/PROTOCOL_V5.md" "${DOCS_DIR}/"
-cp "${PROJECT_ROOT}/PROTOCOL_V5_TEST_VECTORS.md" "${DOCS_DIR}/"
-cp "${PROJECT_ROOT}/PROTOCOL_V4.md" "${DOCS_DIR}/"
-cp "${PROJECT_ROOT}/LATENCY_VALIDATION.md" "${DOCS_DIR}/"
-cp "${PROJECT_ROOT}/DIAGNOSTICS.md" "${DOCS_DIR}/"
-mkdir -p "${DOCS_DIR}/docs" "${BUNDLE_DIR}/tools"
-cp -R "${PROJECT_ROOT}/docs/diagnostic-examples" "${DOCS_DIR}/docs/"
+cp -R "${PROJECT_ROOT}/docs/." "${DOCS_DIR}/"
+mkdir -p "${BUNDLE_DIR}/tools"
 cp "${PROJECT_ROOT}/tools/diagnostic_report.py" "${BUNDLE_DIR}/tools/"
 cp "${PROJECT_ROOT}/LICENSE" "${DOCS_DIR}/"
 
 if [[ "${BUILD_ANDROID}" -eq 1 ]]; then
     ANDROID_OUTPUT_DIR="${BUNDLE_DIR}/Android"
     mkdir -p "${ANDROID_OUTPUT_DIR}"
-    cp "${APK_SRC}" "${ANDROID_OUTPUT_DIR}/Doritrack-v5.apk"
+    cp "${APK_SRC}" "${ANDROID_OUTPUT_DIR}/Doritrack.apk"
 fi
 
 BRANCH="$(git -C "${PROJECT_ROOT}" branch --show-current)"
@@ -229,7 +222,7 @@ fi
     echo "name=${NAME}"
     if [[ "${BUILD_ANDROID}" -eq 1 ]]; then
         echo "android_version_name=${VERSION}"
-        echo "android_version_code=42"
+        echo "android_version_code=44"
     fi
     echo "built_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     echo "branch=${BRANCH}"
@@ -237,7 +230,7 @@ fi
     echo "working_tree_dirty=${DIRTY}"
     echo "transport=explicit-usb-tether-or-local-network-udp"
     echo "udp_port=42825"
-    echo "protocol=5"
+    echo "protocol=6"
     echo "legacy_protocol=4-usb-explicit"
     echo "linux_arch=x86_64"
     echo "linux_launcher=tauri"
@@ -266,5 +259,5 @@ git -C "${PROJECT_ROOT}" diff --check
 echo "Bundle: ${BUNDLE_DIR}"
 echo "Archive: ${ARCHIVE_PATH}"
 if [[ "${BUILD_ANDROID}" -eq 1 ]]; then
-    echo "Android package: ${ANDROID_OUTPUT_DIR}/Doritrack-v5.apk"
+    echo "Android package: ${ANDROID_OUTPUT_DIR}/Doritrack.apk"
 fi

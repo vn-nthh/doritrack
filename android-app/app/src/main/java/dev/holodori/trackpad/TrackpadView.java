@@ -6,6 +6,7 @@ import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
 import android.graphics.PointF;
+import android.graphics.Rect;
 import android.graphics.RectF;
 import android.os.Build;
 import android.view.InputDevice;
@@ -13,6 +14,7 @@ import android.view.MotionEvent;
 import android.view.View;
 
 import java.util.Arrays;
+import java.util.Collections;
 
 final class TrackpadView extends View {
     private static final int BACKGROUND = Palette.BG;
@@ -164,6 +166,20 @@ final class TrackpadView extends View {
                 radius * 2.4f
         );
         updateZoneTransform();
+        updateGestureExclusion();
+    }
+
+    /**
+     * While locked, ask Android not to claim edge swipes inside the play view
+     * (it caps the excluded height per edge). A recognized back gesture would
+     * otherwise steal and cancel a finger that slides toward a side edge.
+     * Setup-time window state only: nothing runs per touch.
+     */
+    private void updateGestureExclusion() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return;
+        setSystemGestureExclusionRects(locked
+                ? Collections.singletonList(new Rect(0, 0, getWidth(), getHeight()))
+                : Collections.emptyList());
     }
 
     @Override
@@ -440,7 +456,8 @@ final class TrackpadView extends View {
                 actionPointerId,
                 eventTimeNanos(event),
                 callbackNanos,
-                true
+                true,
+                false
         );
     }
 
@@ -460,7 +477,8 @@ final class TrackpadView extends View {
                     0,
                     historicalEventTimeNanos(event, historyIndex),
                     callbackNanos,
-                    false
+                    false,
+                    true
             );
         }
         sendFrame(
@@ -470,7 +488,8 @@ final class TrackpadView extends View {
                 0,
                 eventTimeNanos(event),
                 callbackNanos,
-                true
+                true,
+                false
         );
     }
 
@@ -481,7 +500,8 @@ final class TrackpadView extends View {
             int actionPointerId,
             long sampleEventNanos,
             long callbackNanos,
-            boolean current
+            boolean current,
+            boolean moreFollow
     ) {
         int contactCount = 0;
         float sizeScale = Math.max(1f, Math.max(getWidth(), getHeight()));
@@ -550,7 +570,8 @@ final class TrackpadView extends View {
                 frameY,
                 framePressure,
                 frameTouchMajor,
-                frameTouching
+                frameTouching,
+                moreFollow
         );
     }
 
@@ -1005,6 +1026,7 @@ final class TrackpadView extends View {
         clearEdit();
         clearPointerState();
         updateZoneTransform();
+        updateGestureExclusion();
         saveZone();
         invalidate();
     }
@@ -1023,7 +1045,8 @@ final class TrackpadView extends View {
                 frameY,
                 framePressure,
                 frameTouchMajor,
-                frameTouching
+                frameTouching,
+                false
         );
         clearPointerState();
     }

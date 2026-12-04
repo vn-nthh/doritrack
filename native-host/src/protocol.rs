@@ -23,6 +23,8 @@ pub const FRAME_FLAG_SESSION_START: u8 = 0x02;
 pub const FRAME_FLAG_HISTORICAL: u8 = 0x04;
 pub const CONTACT_FLAG_INSIDE: u8 = 0x01;
 pub const CONTACT_FLAG_TIP: u8 = 0x02;
+/// Retired phone pressure-filter bit. Older phones may still set it; hosts
+/// accept it and ignore it, so every touching contact is keyboard input.
 pub const CONTACT_FLAG_KEY_SUPPRESSED: u8 = 0x04;
 
 pub const FRAME_HEADER_SIZE: usize = 68;
@@ -92,10 +94,6 @@ impl Contact {
 
     pub fn touching(&self) -> bool {
         self.flags & CONTACT_FLAG_TIP != 0
-    }
-
-    pub fn key_suppressed(&self) -> bool {
-        self.flags & CONTACT_FLAG_KEY_SUPPRESSED != 0
     }
 }
 
@@ -396,6 +394,19 @@ impl OrderedFrames {
         self.buffered[sequence as usize % MAX_REORDERED_FRAMES]
             .as_ref()
             .is_some_and(|frame| frame.sequence == sequence)
+    }
+
+    /// Selective ACK: bit `i` set means frame `expected + 1 + i` is buffered
+    /// behind the missing expected frame, so the sender need not repair it.
+    pub fn selective_ack(&self) -> u64 {
+        (0..u64::BITS).fold(0, |bits, offset| {
+            let sequence = self.next_sequence.wrapping_add(1 + u64::from(offset));
+            if self.contains_sequence(sequence) {
+                bits | 1 << offset
+            } else {
+                bits
+            }
+        })
     }
 
     pub fn push(&mut self, frame: TouchFrame) {

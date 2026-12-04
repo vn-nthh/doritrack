@@ -2,291 +2,222 @@
 
 # Doritrack
 
-Use an Android phone as a six-lane touch controller for
+Use an Android phone as a low-latency, six-lane multi-touch controller for
 [hololive Dreams (holodori)](https://store.steampowered.com/app/4282500/hololive_Dreams/)
 on Windows or Linux.
 
-Tap, hold, slide, and play chords on the phone. The app turns those touches
-into lane keys. The default keys are `S D F J K L`.
+Tap, hold, slide across lanes without gaps, and play independent multi-finger
+chords on your phone. Doritrack converts those touches into ordinary keyboard
+input on your PC (default lanes `S D F J K L`).
 
 > This is an unofficial community tool. It is not affiliated with COVER Corp.,
-> hololive production, or QualiArts.
+> hololive production, or QualiArts. It sends ordinary OS keyboard input and
+> never opens, reads, or modifies the game process.
 
 ## Download
 
-The stable version is **v0.5.2**, with authenticated USB/Wi-Fi sessions,
-pairing, thumb mode, lower-latency scheduling, optional pressure calibration,
-session diagnostics, faster recovery after a dropout, and optional same-lane
-tap spacing.
-Install the phone and host from the same release.
+The latest published stable release is **v0.5.2** (authenticated USB/Wi-Fi
+sessions, pairing, thumb mode, faster dropout recovery, optional 2 ms same-lane
+re-tap spacing, and schema-2 diagnostics). Install the PC and Android apps from
+the **same release**.
 
-The portable Windows ZIP contains only the Windows app and its supporting
-files. Download the Android APK separately from the same release. Microsoft
-Store distribution uses MSIX with Microsoft's free package signing after
-certification; see the [Store packaging guide](packaging/MICROSOFT_STORE.md).
+> **Note on this branch:** This repository's documentation reflects the current
+> **v0.6 (`protocol-v6`)** working tree, which reduces Wi-Fi/USB overhead
+> through 1-RTT session startup, multi-frame records, and selective ACKs, and
+> removes the earlier optional pressure filter. Protocol v6 is not
+> wire-compatible with v0.5.x (update both devices together when v0.6 releases),
+> but v0.5.x device pairings stay compatible across upgrades.
 
-- [Windows app](https://github.com/vn-nthh/doritrack/releases/download/v0.5.2/Doritrack-v0.5.2-windows-x64.zip)
-- Linux app: a ready-made download is not available yet. See the
-  [Linux setup guide](LINUX_SETUP.md) if you want to build and use it now.
-- [Android app](https://github.com/vn-nthh/doritrack/releases/download/v0.5.2/Doritrack-v0.5.2-android.apk)
-- [Release notes](https://github.com/vn-nthh/doritrack/releases/tag/v0.5.2)
+- [Windows app (v0.5.2 portable ZIP)](https://github.com/vn-nthh/doritrack/releases/download/v0.5.2/Doritrack-v0.5.2-windows-x64.zip)
+- [Android app (v0.5.2 signed APK)](https://github.com/vn-nthh/doritrack/releases/download/v0.5.2/Doritrack-v0.5.2-android.apk)
+- [v0.5.2 Release notes](https://github.com/vn-nthh/doritrack/releases/tag/v0.5.2)
+- **Linux:** Prebuilt Linux archives are not published yet; see the
+  [Linux Setup Guide](docs/guides/linux-setup.md) to build and run on `x86_64`
+  Linux.
+- **Microsoft Store:** Store distribution uses MSIX; see
+  [Microsoft Store packaging](packaging/MICROSOFT_STORE.md).
 
-**Upgrading from v0.5.0 or newer:** install the new APK over the old one. It
-keeps the phone app's settings and pairing.
+The portable Windows ZIP contains only the Windows app and supporting files;
+download the Android APK separately from the same release.
 
-**Upgrading from a v0.5.0 alpha or v0.4.x:** those builds used a different
-signing key. Uninstall the old APK once, install v0.5.2, and pair again.
-Uninstalling clears the phone app's settings and pairing.
+**Upgrading from v0.4.x or early debug-signed alphas:** Uninstall the old APK
+once, install the release-signed APK, and pair again (uninstalling clears local
+settings and pairing). Releases from v0.5.0 onward share the same release key
+and update in place.
 
-You need:
+### What you need
 
-- a Windows 10 or 11 PC, or a Linux PC;
-- an Android phone;
-- USB tethering and a USB data cable, or both devices on the same private local
-  network with the phone connected over Wi-Fi.
+- A Windows 10/11 PC or an `x86_64` Linux PC.
+- An Android phone (Android 6.0 / API 23 or newer).
+- Either a **USB data cable** with Android **USB tethering**, or both devices on
+  the same private **Wi-Fi / local network**.
 
-## Quick start
+No USB debugging, phone root access, custom USB driver, or Android location
+permission is required.
+
+## Quick Start
 
 ### Windows
 
-1. Download and unzip the Windows app.
-2. Install the Android app on the phone.
-3. For USB, connect a data cable and enable **USB tethering** in the phone's
-   settings. For Wi-Fi, connect both devices to the same private local network.
-4. Open `HolodoriUsbController.exe`, accept the administrator prompt, and open
-   Doritrack on the phone.
-5. Select the same connection type on both devices.
-6. On first use, press **Pair** on both devices. Tap the host's eight numbered
-   lanes on the phone in order, confirm **Pattern matched**, then click
-   **Approve** on the PC. Later sessions remember this pairing.
-7. Change the six lane keys in **Preferences** if needed, then press **Start**
-   on both devices.
-8. Arrange and lock the phone's play area, or select thumb mode, then play.
-9. Press **Stop** when finished.
+1. Download and extract the Windows ZIP, and install the Android APK from the
+   same release.
+2. Connect the link:
+   - **USB cable:** Plug in a data cable and turn on **USB tethering** in your
+     phone's network/hotspot settings.
+   - **Wi-Fi:** Connect both the PC and phone to the same private local network.
+3. Open `HolodoriUsbController.exe`, accept the administrator prompt (needed so
+   keys work inside elevated games and for optional USB route protection), and
+   open **Doritrack** on your phone.
+4. Select **USB cable** or **Wi-Fi** on both devices.
+5. On first use, click **Pair** on both devices. Tap the eight numbered lanes
+   shown on the PC in order on your phone, confirm the phone displays
+   **Pattern matched**, then click **Approve** on the PC. Future sessions
+   remember this pairing across both USB and Wi-Fi.
+6. Open **Preferences** to change the six lane keys (`S D F J K L`) or options
+   if needed, then click **Start** on both devices.
+7. Position, resize, and lock the play area on your phone (or enable **Thumb
+   mode** in phone Preferences), then play.
+8. Click **Stop** when finished.
 
 ### Linux
 
-Linux needs a small amount of one-time setup before the first play session.
-Follow the [Linux setup guide](LINUX_SETUP.md), then:
+Complete the one-time `/dev/uinput` group and firewall steps in the
+[Linux Setup Guide](docs/guides/linux-setup.md), then run
+`./HolodoriUsbController` from the Linux bundle and follow steps 4–8 above (no
+`sudo` is required during normal play).
 
-1. Unpack the Linux bundle and install the Android app on the phone.
-2. Connect by USB tethering or the same private local network.
-3. Open `HolodoriUsbController` from the bundle folder and open the phone app.
-4. Select the same connection type and complete the first-use **Pair** flow
-   described above, including local **Approve** on the PC.
-5. Change lane keys if needed, press **Start** on both devices, and arrange the
-   phone's play area.
-6. Start the game and play. Press **Stop** when finished.
+## What It Supports
 
-The name and location of the USB tethering setting depend on the phone. It is
-usually under **Network**, **Connections**, **Hotspot**, or **Tethering**.
+- **Taps, holds, slides, and chords:** Full `MotionEvent` history is preserved;
+  slides walk every crossed lane press-before-release with no gap; multi-finger
+  holds are reference-counted per lane.
+- **Edge-drift tolerance:** Drifting just outside the locked play rectangle
+  keeps the nearest outer lane held until you lift your finger.
+- **Thumb mode:** Splits the phone into two three-lane clusters with an
+  adjustable center gap while keeping cross-center slides continuous and
+  symmetric across lanes 3 and 4.
+- **Clean disconnect recovery:** Disconnecting releases held keys immediately
+  instead of leaving them stuck or replaying seconds-old taps after reconnect.
+  On Windows, if the controller stops or crashes, the launcher releases all six
+  lane keys as a failsafe.
+- **Authenticated local transport:** Protocol v6 encrypts and authenticates
+  every session using Noise XX/IK and ChaCha20-Poly1305. Legacy unpaired
+  **Protocol v4** is available only as an explicit USB-only option.
 
-## What it supports
+## Controller Options (Preferences)
 
-- Taps become quick key presses.
-- Holds stay pressed until the finger lifts, even if it moves just outside the
-  play area; the nearest edge lane stays held.
-- Slides pass through every crossed lane in order.
-- Multiple fingers can hold different lanes at the same time.
-- A disconnect releases held keys instead of leaving them stuck. If the
-  controller stops or crashes, the PC app releases all six lane keys.
-- Lane keys can be changed in the app.
+- **Keys (`S D F J K L`):** Click any slot and press a letter or number (all six
+  must be unique). Test custom keys in Notepad or a text editor before opening
+  the game.
+- **Don't use the phone's internet** *(USB cable only)*: Prevents Windows or
+  Linux from routing PC internet traffic over the phone's cellular data while
+  USB tethering is active, and restores original settings safely on Stop or
+  after a crash. On Linux, requires NetworkManager 1.44+ and `rndis_host`; use
+  **Check again** after reconnecting.
+- **Separate fast same-lane taps (beta):** Spaces rapid same-lane re-presses and
+  second-finger same-lane landings by 2 ms so state-polling games recognize fast
+  re-taps without delaying slides or cross-lane notes.
+- **Save a latency report when stopping** *(off by default)*: Records schema-2
+  session health and incidents in memory and writes them only after **Stop**.
+  Click **Open report folder** after stopping; enable **Preferences ->
+  Diagnostics** on Android too for cross-device correlation (see the
+  [Diagnostics Guide](docs/guides/diagnostics.md)).
+- **Protocol v4** *(USB cable only, off by default)*: Explicit legacy unpaired
+  USB mode for migration. Never available over Wi-Fi.
+- **Paired phone -> Forget:** Clears the remembered peer so you can pair a
+  different device.
 
-## How the connection works
-
-USB tethering creates a private cable connection between the phone and PC. The
-Android app sends your touches through that connection, so no USB debugging,
-phone root access, or special USB driver is needed.
-Alternatively, select Wi-Fi to use the same private local network. Pair and
-Start use only the connection type you select.
-
-The controller is designed to keep taps, holds, slides, and chords in the right
-order. If the connection breaks, it releases held keys and avoids playing old
-touches after reconnection.
-
-The tool sends normal keyboard input to the PC. It does not open, read, or
-change the game process.
-
-Protocol V5 authenticates the paired devices and encrypts input. The first-use
-lane pattern must match, and pairing requires approval on the PC. Allow the
-controller through the firewall on your selected USB or private local network.
-Use a trusted PC and keep the UDP listener off public networks. Legacy protocol
-v4 is available only through the explicit USB option and has no authenticated
-pairing.
-
-Developers can read the [architecture guide](EXPERIMENTAL_ARCHITECTURE.md) and
-[protocol v5 specification](PROTOCOL_V5.md) and
-[interoperability vectors](PROTOCOL_V5_TEST_VECTORS.md) for the shipping transport.
-The [protocol v4 specification](PROTOCOL_V4.md) documents the legacy USB mode.
-
-## Controller options
-
-### Lane keys
-
-Select each key box and press the letter or number you want to use. The default
-layout is `S D F J K L`.
-
-Test custom keys in Notepad before opening the game. On Windows the launcher
-always asks for administrator access when it opens, so it can send keys to a
-game that runs as administrator.
-
-### Separate fast same-lane taps (beta)
-
-Turn on **Preferences > Separate fast same-lane taps (beta)** if a fast re-tap
-on one lane is sometimes missed. Key changes on one lane that would reach
-Windows at the same instant are spaced by 2 ms, so the game sees each release
-and press. Slides and taps on different lanes are never delayed, and a tap is
-delayed by at most about 6 ms. The option is off by default.
-
-### Don't use the phone's internet
-
-USB tethering can make the PC use the phone as an internet connection. Turn on
-**Don't use the phone's internet** if you only want the local phone-to-PC link.
-
-The app restores the setting when you stop. If the app was interrupted, open it
-again and follow the recovery message before playing.
-
-If the phone is disconnected, Windows route cleanup stays pending while the
-launcher remains usable. Reconnect the phone, enable **USB tethering**, then
-click **Pair** or **Start** to retry recovery. The app keeps the saved settings
-until it can restore the same adapter safely; pending cleanup for an absent
-adapter does not block local-network mode.
-
-On Linux, your desktop may ask for permission to change this network setting.
-The app checks the result before it lets a protected session start. See the
-[Linux setup guide](LINUX_SETUP.md#keeping-the-pc-off-the-phones-internet) for
-requirements and troubleshooting.
-
-The status line distinguishes **Waiting**, **Phone connected**,
-**Recovering**, and **Stopping**. Recovering means held input has been released
-and the controller is waiting for a fresh phone session; you do not need to
-press Start again.
-
-### Save a latency report when stopping
-
-Leave this on if you want a report after playing. After **Stop**, use
-**Preferences > Open report folder**. Portable Windows reports use `%LOCALAPPDATA%\Doritrack\Logs`; Store MSIX reports use
-`%LOCALAPPDATA%\Packages\<PackageFamilyName>\LocalState\Logs`.
-Reports survive app updates. Copy Store reports elsewhere before an app reset or
-uninstall if you want to keep them. Releases before v0.5.1-alpha2 keep their reports
-under `Windows\Logs` in the extracted folder. Linux locations are listed in the
-[Linux setup guide](LINUX_SETUP.md#latency-reports). The app writes the report
-only after you press **Stop**, not while you are playing.
-
-Reports now include session health and clustered incidents. For sender ACK,
-repair and discarded-frame evidence, enable **Preferences > Diagnostics** on
-Android too, then export its reports after Stop. See the
-[diagnostic guide and example reports](DIAGNOSTICS.md) for cross-device correlation,
-latency bounds, sample quality and coverage limits.
-
-## Optional light-touch filter
-
-Android **Preferences > Light-touch filter · keys only** optionally rejects
-light brushes. Compare brushes and normal taps on its test pad, watch the live
-pressure marker, and drag the cutoff slider. Accepted holds remain active until
-lift; the filter defaults off. See [pressure calibration](android-app/README.md#calibrate-the-optional-keyboard-pressure-filter).
-Install phone and host v0.5.1-alpha3 or newer together before enabling it.
-
-## Linux users
-
-Linux needs one-time permission and firewall setup. The dedicated
-[Linux setup guide](LINUX_SETUP.md) has the commands, distribution notes,
-internet-routing option, and Linux troubleshooting in one place.
-
-Use the safe permission steps in the guide. Avoid shortcuts that give every
-account on the PC control over keyboard input.
+During play, the launcher displays **Waiting for your phone…**, **Connected**,
+**Reconnecting…** (held keys have already been released; no need to restart),
+and **Stopping…**.
 
 ## Troubleshooting
 
-### The phone does not connect
+- **Phone does not connect:** Verify the USB cable supports data (not
+  charge-only), toggle USB tethering off/on, and make sure both devices use the
+  same release, same transport, and have **Start** active. On Wi-Fi, keep both
+  devices on the same private subnet with router client/AP isolation disabled.
+  Allow inbound UDP port `42825` in your firewall on the selected private/USB
+  interface, and close any second instance of Doritrack.
+- **Windows launcher does not open:** Install or update the Microsoft Edge
+  WebView2 Runtime (normally preinstalled on Windows 10/11).
+- **Keys work in Notepad but not in the game:** On Windows, accept the UAC
+  administrator prompt when launching `HolodoriUsbController.exe` so keys can
+  reach an elevated game.
+- **Fast re-tap on one lane is missed:** Turn on **Preferences -> Separate fast
+  same-lane taps (beta)** on the PC and test again.
+- **Antivirus flags the controller:** Some antivirus products (including
+  Microsoft Defender's heuristic/ML checks) may flag unsigned portable
+  executables. Verify the download's SHA-256 against the release page or the
+  ZIP's `SHA256SUMS.txt`.
+- **Linux launcher or keys issues:** See
+  [Linux troubleshooting](docs/guides/linux-setup.md#troubleshooting) for
+  `/dev/uinput` permissions, Wayland/NVIDIA graphics notes, and NetworkManager
+  tether checks.
+- **Android APK refuses to install (signature conflict):** Uninstall any old
+  v0.4.x or debug-signed alpha APK first, install the release-signed APK, and
+  pair again.
 
-- Make sure the cable supports data, not charging only.
-- Turn USB tethering off and on again.
-- Wait for the PC to show a new USB network connection.
-- Select the same transport on both devices, complete pairing, and press
-  **Start** on both.
-- For Wi-Fi, use the same private subnet and check that the router allows
-  devices to communicate with each other.
-- On Windows, allow the controller when Windows Firewall asks.
-- Close any second copy of the controller.
-- On Linux, follow the connection checks in the
-  [Linux setup guide](LINUX_SETUP.md#the-phone-does-not-connect).
+## Documentation Map
 
-### The Windows app does not open
+Start at [`docs/README.md`](docs/README.md) for the full index, or jump
+directly to a topic:
 
-The launcher uses Microsoft Edge WebView2, which is normally included with
-Windows 10 and 11. Install or update the WebView2 Runtime if the launcher stays
-closed.
+- **Architecture & Engineering Handbook** *(Problem -> Constraints -> Solution -> Trade-offs)*:
+  - [System Architecture](docs/architecture.md)
+  - [1. Input Semantics](docs/engineering/input-semantics.md)
+  - [2. Transport and Latency](docs/engineering/transport-and-latency.md)
+  - [3. Security and Pairing](docs/engineering/security-and-pairing.md)
+  - [4. Host OS and Tethering](docs/engineering/host-os-and-tethering.md)
+  - [5. Diagnostics and Validation](docs/engineering/diagnostics-and-validation.md)
+- **Protocol Specifications:**
+  - [Protocol v6 Specification](docs/protocol/v6.md) &
+    [v6 Test Vectors](docs/protocol/v6-test-vectors.md)
+  - Legacy references: [Protocol v5](docs/legacy/protocol-v5.md),
+    [v5 Test Vectors](docs/legacy/protocol-v5-test-vectors.md),
+    [Protocol v4](docs/legacy/protocol-v4.md)
+- **Guides & Policies:**
+  - [Linux Setup Guide](docs/guides/linux-setup.md) ·
+    [Diagnostics Guide](docs/guides/diagnostics.md) ·
+    [Privacy Policy](PRIVACY.md)
+- **Developers & Packaging:**
+  - [Android Companion App](android-app/README.md) ·
+    [Packaging Overview](packaging/README.md) ·
+    [Android Release Signing](packaging/ANDROID_SIGNING.md) ·
+    [Microsoft Store (MSIX)](packaging/MICROSOFT_STORE.md) ·
+    [Engineering Contract](AGENTS.md)
 
-### The Linux app does not open
+## For Developers
 
-See [Linux troubleshooting](LINUX_SETUP.md#troubleshooting) for missing desktop
-libraries, graphics problems, input permissions, firewall setup, and tether
-policy messages.
+Doritrack consists of a native Rust host (`native-host/`), a Java Android app
+(`android-app/`), a Tauri v2 launcher (`tauri-launcher/`), and offline Python
+diagnostic tools (`tools/`), engineered around an **8.333 ms** (120 Hz) design
+budget.
 
-### Keys work outside the game but not inside it
-
-The launcher runs as administrator on Windows for exactly this case. If you
-declined the elevation prompt, close the launcher and open it again.
-
-### A fast re-tap on one lane is missed
-
-Turn on **Preferences > Separate fast same-lane taps (beta)** on the PC and try
-again. Please report whether fast same-lane patterns register better with the
-option on or off.
-
-### Antivirus flags the controller
-
-Some antivirus products, including Microsoft Defender's machine-learning
-detection, may flag the unsigned controller executable. Compare the download's
-SHA-256 with the one on the release page or in the zip's `SHA256SUMS.txt`.
-
-### The Android app will not install
-
-Releases before v0.5.0 use a different signing key. Uninstall the old Holodori
-controller app once, install the current release, then pair again. This clears
-the phone app's settings and pairing.
-
-## For developers
-
-The live input path uses a native Rust host, an Android app, and a small Tauri
-launcher. The protocol is designed around an 8.333 ms frame budget for 120 Hz
-play, but real results still depend on the phone, cable, and PC.
-
-Build the release bundle from PowerShell:
-
-Set up the [Android release signing key](packaging/ANDROID_SIGNING.md) first.
+Set up the [Android release signing key](packaging/ANDROID_SIGNING.md) first,
+then build a release bundle:
 
 ```powershell
+# Windows portable ZIP + signed standalone APK
 .\packaging\build-experimental.ps1 `
   -CargoHome "$env:USERPROFILE\.cargo" `
   -JavaHome $env:JAVA_HOME `
   -AndroidSdk $env:ANDROID_SDK_ROOT
 ```
 
-Or from Bash on Linux:
-
 ```sh
+# Linux x86_64 bundle
 packaging/build-linux.sh
 ```
 
-Run the native tests:
-
-```powershell
-cargo test --manifest-path native-host\Cargo.toml --all-targets
-```
-
-On Linux:
+Run the native test suite:
 
 ```sh
 cargo test --manifest-path native-host/Cargo.toml --all-targets
 ```
 
-See the [Linux setup guide](LINUX_SETUP.md),
-[architecture guide](EXPERIMENTAL_ARCHITECTURE.md), and
-[protocol v5 specification](PROTOCOL_V5.md) for current source-build details.
-The [protocol v4 specification](PROTOCOL_V4.md) documents the published v0.4.x
-transport and the explicit legacy migration mode.
+See [System Architecture](docs/architecture.md#building-and-running-tests-from-source)
+for the full Android, launcher, loopback benchmark, and tool test commands.
 
 ## License
 

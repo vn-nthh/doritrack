@@ -7,6 +7,7 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.Process;
+import android.view.Display;
 import android.view.View;
 import android.view.WindowManager;
 import android.widget.Toast;
@@ -19,7 +20,7 @@ import java.io.OutputStream;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
 
-/** Explicit V5 setup/pairing front end and latency-sensitive play surface. */
+/** Explicit setup/pairing front end and latency-sensitive play surface. */
 public final class MainActivity extends Activity implements
         TouchTransport.Listener,
         SetupView.Listener {
@@ -70,7 +71,7 @@ public final class MainActivity extends Activity implements
 
     @Override
     public void onBackPressed() {
-        if (playing || transport instanceof V5Transport) {
+        if (playing || transport instanceof SecureTransport) {
             stopCurrent();
             showSetup();
             return;
@@ -82,6 +83,7 @@ public final class MainActivity extends Activity implements
     private void showSetup() {
         playing = false;
         trackpadView = null;
+        preferFastestDisplayMode(false);
         setupView = new SetupView(this, this);
         setContentView(setupView);
         try {
@@ -90,6 +92,32 @@ public final class MainActivity extends Activity implements
             setupView.setPaired(false);
             setupView.finishPairing(false, error.getMessage());
         }
+    }
+
+    /**
+     * Many phones tie the touch scan rate to the display refresh rate, and the
+     * locked play view is renderless, so adaptive refresh may idle it low.
+     * Pin the highest-refresh mode at the current resolution during play.
+     */
+    private void preferFastestDisplayMode(boolean play) {
+        WindowManager.LayoutParams attributes = getWindow().getAttributes();
+        int modeId = 0;
+        Display display = getWindowManager().getDefaultDisplay();
+        if (play && display != null) {
+            Display.Mode current = display.getMode();
+            float fastest = 0f;
+            for (Display.Mode mode : display.getSupportedModes()) {
+                if (mode.getPhysicalWidth() == current.getPhysicalWidth()
+                        && mode.getPhysicalHeight() == current.getPhysicalHeight()
+                        && mode.getRefreshRate() > fastest) {
+                    fastest = mode.getRefreshRate();
+                    modeId = mode.getModeId();
+                }
+            }
+        }
+        if (attributes.preferredDisplayModeId == modeId) return;
+        attributes.preferredDisplayModeId = modeId;
+        getWindow().setAttributes(attributes);
     }
 
     private void hideSystemUi() {
@@ -107,15 +135,15 @@ public final class MainActivity extends Activity implements
     public void onPairRequested(SetupView.Selection selection) {
         stopCurrent();
         setupView.startPairing();
-        V5Transport v5 = new V5Transport(this, this, selection.transport);
-        transport = v5;
-        v5.startPairing(pairingListenerFor(v5));
+        SecureTransport secure = new SecureTransport(this, this, selection.transport);
+        transport = secure;
+        secure.startPairing(pairingListenerFor(secure));
     }
 
     @Override
     public void onPairCancelled() {
-        if (transport instanceof V5Transport) {
-            ((V5Transport) transport).cancelPairing();
+        if (transport instanceof SecureTransport) {
+            ((SecureTransport) transport).cancelPairing();
         }
         transport = null;
         setupView.finishPairing(false, "Pairing cancelled");
@@ -126,7 +154,7 @@ public final class MainActivity extends Activity implements
         stopCurrent();
         transport = selection.legacyV4
                 ? new UdpTransport(this, this)
-                : new V5Transport(this, this, selection.transport);
+                : new SecureTransport(this, this, selection.transport);
         trackpadView = new TrackpadView(
                 this,
                 transport,
@@ -137,6 +165,7 @@ public final class MainActivity extends Activity implements
         playing = true;
         reconnectDelayMillis = RECONNECT_MIN_MILLIS;
         setContentView(trackpadView);
+        preferFastestDisplayMode(true);
         if (!transport.open()) scheduleReconnect();
     }
 
@@ -153,8 +182,8 @@ public final class MainActivity extends Activity implements
 
     @Override
     public void onPatternEntered(int[] lanes) {
-        if (!(transport instanceof V5Transport)
-                || !((V5Transport) transport).submitPairingPattern(lanes)) {
+        if (!(transport instanceof SecureTransport)
+                || !((SecureTransport) transport).submitPairingPattern(lanes)) {
             setupView.finishPairing(false, "Pairing attempt is no longer active");
         }
     }
@@ -192,8 +221,8 @@ public final class MainActivity extends Activity implements
         });
     }
 
-    private V5Transport.PairingListener pairingListenerFor(V5Transport owner) {
-        return new V5Transport.PairingListener() {
+    private SecureTransport.PairingListener pairingListenerFor(SecureTransport owner) {
+        return new SecureTransport.PairingListener() {
             private void update(Runnable action) {
                 runOnUiThread(() -> {
                     if (transport == owner && setupView != null) action.run();

@@ -6,7 +6,7 @@ import java.io.PrintWriter;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /** Numeric flight recorder. No Android APIs, logging, allocation or new locks on publication.
- * Queue-domain producers already hold V5Transport.queueLock; writer/control have separate rings.
+ * Queue-domain producers already hold SecureTransport.queueLock; writer/control have separate rings.
  * Only the diagnostic worker reads rings or analyzes events. Report I/O is after producer exit.
  */
 final class DiagnosticRecorder {
@@ -221,7 +221,7 @@ final class DiagnosticRecorder {
         File summary = new File(directory, name + ".txt.tmp");
         File trace = new File(directory, name + ".csv.tmp");
         try (PrintWriter out = new PrintWriter(summary, "UTF-8")) {
-            out.println("Doritrack Android diagnostic report schema=2 protocol=5");
+            out.println("Doritrack Android diagnostic report schema=2 protocol=" + SecureProtocol.VERSION);
             out.println(environment);
             out.println("observed=" + observed + " dropped=" + dropped() + " incidents=" + incidents
                     + " omitted_incident_triggers=" + omittedIncidents + " evidence_omitted=" + omittedEvidence

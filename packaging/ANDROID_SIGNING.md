@@ -1,12 +1,13 @@
-# Android release signing
+# Android Release Signing
 
-An APK needs a signing key, not a purchased certificate. Keep the same private
-key for every release so Android can install future updates. The alpha8 APK
-used the Android debug certificate; release builds now use your private key.
-Without signing settings, Gradle produces an unsigned release for build/lint
-checks. Distribution scripts require a non-debug private key and fail closed.
+Android requires a consistent private signing key across releases so users can
+install updates in place. Without signing settings, Gradle still builds unsigned
+release APKs for CI compile and lint checks, while distribution scripts
+(`build-signed-apk.ps1`, `build-experimental.ps1`, and optional APK builds in
+`build-linux.sh`) enforce `requireReleaseSigning` and fail closed against debug
+or missing keys.
 
-## First build on Windows
+## First-Time Key Setup (Windows)
 
 From the repository root:
 
@@ -14,77 +15,79 @@ From the repository root:
 .\packaging\build-signed-apk.ps1 -InitializeKey
 ```
 
-This creates a 3072-bit RSA key with a 10,000-day certificate and a random
-password. Both files are in the Git-ignored `.signing` directory, whose Windows
-permissions are restricted to your account before any secrets are written:
+This creates the Git-ignored `.signing/` directory, locks its Windows ACL to
+your user account **before** writing any secret, generates a 3072-bit RSA
+PKCS#12 keystore valid for 10,000 days (`CN=Doritrack Release`, alias
+`doritrack`) with a random 32-byte password, and writes:
 
-- `doritrack-release.p12`: the private key and public certificate.
-- `android-release.properties`: the key path, alias, and plaintext passwords.
+- `.signing/doritrack-release.p12` — private key and public certificate.
+- `.signing/android-release.properties` — keystore path, alias, and passwords.
 
-Back up **both files** in an encrypted backup or password manager before
-publishing. Losing them prevents signing compatible updates. Never commit,
-attach, publish, or paste these files into chat. The script refuses to overwrite
-an existing key or output APK. Do not run `-InitializeKey` again for a new version.
+> **Back up both files immediately** in an encrypted backup or password manager
+> before publishing. Losing them prevents signing compatible updates for
+> existing installations. Never commit, attach, publish, or paste either file.
+> Do not run `-InitializeKey` again for later versions; the script refuses to
+> overwrite existing keys or outputs.
 
-The script runs Android unit tests, debug/release builds, debug/release lint,
-signature verification, and alignment verification. It writes the signed APK,
-SHA-256 checksum, and a public signing report under `release/`. It uses `VERSION`
-and the version code in `android-app/app/build.gradle` unless overridden.
+The script then runs unit tests, debug and release builds, debug and release
+lint, `apksigner` signature verification (rejecting `CN=Android Debug`),
+`zipalign -c -P 16 4`, and version-metadata verification, writing the signed
+APK plus `.sha256` and `.signing.txt` sidecars under `release/`.
 
-## Subsequent builds and v0.5.0
+## Subsequent Signed APK Builds
 
 ```powershell
+# Build using VERSION and the default versionCode in android-app/app/build.gradle
 .\packaging\build-signed-apk.ps1
 
-# When the v0.5.0 source is ready (alpha8 used version code 33):
-.\packaging\build-signed-apk.ps1 -VersionName 0.5.0 -VersionCode 34
+# Override versionName / versionCode for a one-off build
+.\packaging\build-signed-apk.ps1 -VersionName 0.6.0 -VersionCode 45
 ```
 
-The second command writes `release/Doritrack-v0.5.0-release-signed.apk`.
-Version overrides change only that build; they do not update `VERSION`, tags,
-release notes, or the desktop bundle. Use a version code above every previously
-published version. Choose a fresh `-OutputPath` to rebuild the same version.
-`-JavaHome` and `-AndroidSdk` can override tool locations; otherwise the script
-uses environment settings, then this repository's local SDK/JDK.
+- Version overrides apply only to that build; they do not modify `VERSION`,
+  tags, release notes, or desktop bundles. Always choose a `VersionCode`
+  strictly higher than every previously published release.
+- Choose a fresh `-OutputPath` to rebuild the same version without overwriting.
+- Use `-JavaHome` and `-AndroidSdk` to override tool paths; otherwise the script
+  uses environment variables and falls back to the repository's `.android-sdk/`.
+- `build-experimental.ps1` and the optional Android step in `build-linux.sh`
+  read the same Gradle signing configuration so all release artifacts share one
+  signing identity.
 
-`build-experimental.ps1` and the optional Android step in `build-linux.sh` use
-the same Gradle signing settings, so APKs inside bundles use the same key too.
-Keep all release artifacts on the same source revision. Full release validation
-and physical-device checks in `AGENTS.md` still apply before publication.
+## Using an Existing Key on Another Machine
 
-## Existing key or another machine
-
-Restore the two `.signing` files from your backup, or configure all four
-environment variables below. No secret belongs in a command-line argument or
-tracked Gradle file. File paths in `android-release.properties` are relative to
-`android-app/`; use forward slashes for Windows paths in this Java properties
-file. Environment variables take precedence over the local properties.
+Restore the two `.signing/` files from your backup, or set all four environment
+variables below (environment variables take precedence over
+`android-release.properties`; never pass secrets as CLI arguments or commit them
+to Gradle files):
 
 | Environment variable | Value |
-| --- | --- |
-| `DORITRACK_KEYSTORE` | Absolute path to the keystore |
+|---|---|
+| `DORITRACK_KEYSTORE` | Absolute path to `doritrack-release.p12` |
 | `DORITRACK_STORE_PASSWORD` | Keystore password |
 | `DORITRACK_KEY_ALIAS` | Key alias (`doritrack` for generated keys) |
-| `DORITRACK_KEY_PASSWORD` | Key password (same as store password for generated keys) |
+| `DORITRACK_KEY_PASSWORD` | Key password |
 
-## GitHub Actions
+In `android-release.properties`, file paths are relative to `android-app/` and
+must use forward slashes (`../.signing/doritrack-release.p12`).
 
-The Windows release workflow restores this same key from GitHub Actions
-repository secrets. It refuses to publish without them and deletes its temporary
-keystore after the build. Linux CI only compiles an unsigned APK for validation.
+## GitHub Actions Secrets
 
-Configure the following secrets in the GitHub repository's **Settings > Secrets
-and variables > Actions**. This transfers a copy of the private key to GitHub;
-only do so in the repository you trust to run your release workflow.
+`.github/workflows/windows-release.yml` restores this same keystore from
+repository secrets (**Settings -> Secrets and variables -> Actions**), refuses
+to publish if missing, and deletes the temporary keystore file in an
+`if: always()` cleanup step. Linux CI only compiles unsigned APKs for build/lint
+validation.
 
-- `DORITRACK_KEYSTORE_BASE64`: Base64 encoding of `doritrack-release.p12`.
-- `DORITRACK_STORE_PASSWORD`: `storePassword` from the properties file.
-- `DORITRACK_KEY_ALIAS`: `doritrack`.
-- `DORITRACK_KEY_PASSWORD`: `keyPassword` from the properties file.
+Required secrets:
 
-With GitHub CLI authenticated, this PowerShell block uploads the local signing
-files as repository secrets without printing their contents. Set the repository
-explicitly before running:
+- `DORITRACK_KEYSTORE_BASE64`: Base64-encoded contents of `doritrack-release.p12`
+- `DORITRACK_STORE_PASSWORD`: `storePassword`
+- `DORITRACK_KEY_ALIAS`: `doritrack`
+- `DORITRACK_KEY_PASSWORD`: `keyPassword`
+
+Upload from an authenticated GitHub CLI session in PowerShell without printing
+secrets:
 
 ```powershell
 $SigningRepo = 'vn-nthh/doritrack'
@@ -104,13 +107,13 @@ foreach ($Entry in @{
 $SigningSettings = $null
 ```
 
-## Installing over an alpha
+## Upgrading From Legacy Debug-Signed Alphas
 
-The new release key differs from the debug key used by existing alphas. Users
-must uninstall the old app once, then install the release-signed APK and pair
-again. Uninstalling clears local settings and pairing. Later releases signed
-with this same key can update normally. This does not uninstall anything
-automatically or replace previously published downloads.
+Releases prior to v0.5.0 used an Android debug key. Users upgrading from those
+builds must uninstall the old app once (clearing local settings and pairing)
+before installing a release-signed APK. All releases signed with the persistent
+release key update normally in place.
 
-References: [Android app signing](https://developer.android.com/studio/publish/app-signing)
-and [apksigner verification](https://developer.android.com/tools/apksigner).
+References:
+[Android app signing](https://developer.android.com/studio/publish/app-signing) ·
+[apksigner verification](https://developer.android.com/tools/apksigner).
