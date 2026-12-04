@@ -26,10 +26,10 @@ public final class SendQueueTest {
         for (int sequence = 1; sequence < 128; sequence++) queue.add(sequence, 8, 2_000_000);
         assertSame(old, queue.next(2_000_000, 128));
         assertEquals(1, queue.next(2_000_000, 128).sequence);
-        assertEquals(1, queue.next(4_000_000, 128).sequence);
-        // Even when a repair becomes due between the two copies, the pair stays contiguous.
+        // The next due repair again goes ahead of the next first copy.
         assertSame(old, queue.next(4_000_000, 128));
         assertEquals(2, queue.next(4_000_000, 128).sequence);
+        assertEquals(3, queue.next(4_000_000, 128).sequence);
     }
 
     @Test
@@ -63,16 +63,17 @@ public final class SendQueueTest {
     }
 
     @Test
-    public void aTwinNeverAbsorbsANewFirstCopy() {
+    public void aNewFirstCopyGoesBeforeOlderTwinsThenTwinsShareOneRecord() {
         SendQueue queue = new SendQueue(8, 64);
         queue.add(0, 40, 0);
         queue.add(1, 40, 0);
         queue.nextBatch(0, 8, 16, 1_000);
         queue.add(2, 40, 0);
-        assertEquals(0, queue.nextBatch(0, 8, 16, 1_000).sequence);
-        assertEquals(2, queue.batchSize());
-        assertEquals(2, queue.nextBatch(0, 8, 16, 1_000).sequence);
+        assertEquals("fresh input first", 2, queue.nextBatch(0, 8, 16, 1_000).sequence);
         assertEquals(1, queue.batchSize());
+        assertEquals(0, queue.nextBatch(0, 8, 16, 1_000).sequence);
+        assertEquals("every owed twin in one record", 3, queue.batchSize());
+        assertNull(queue.nextBatch(0, 8, 16, 1_000));
     }
 
     @Test
@@ -81,10 +82,11 @@ public final class SendQueueTest {
         for (int sequence = 0; sequence < 6; sequence++) queue.add(sequence, 40, 0);
         queue.nextBatch(0, 8, 2, 1_000);
         assertEquals(2, queue.batchSize());
-        queue.nextBatch(0, 8, 16, 80);
+        assertEquals("first copies go first", 2, queue.nextBatch(0, 8, 16, 80).sequence);
         assertEquals(2, queue.batchSize());
-        queue.nextBatch(0, 3, 16, 1_000);
-        assertEquals("the window ends the batch", 1, queue.batchSize());
+        // Twins 0..3 are owed; a window of three stops the twin record at 2.
+        assertEquals(0, queue.nextBatch(0, 3, 16, 1_000).sequence);
+        assertEquals("the window ends the batch", 3, queue.batchSize());
     }
 
     @Test

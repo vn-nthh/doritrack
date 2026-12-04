@@ -26,7 +26,8 @@ pub fn diagnostic_environment() -> String {
     let priority = unsafe { GetPriorityClass(GetCurrentProcess()) };
     let thread = unsafe { GetThreadPriority(GetCurrentThread()) };
     format!(
-        "os=windows process_priority_readback={priority} input_thread_priority_readback={thread} qos_query_ok={} qos_control_mask={} qos_state_mask={} timer_period_1ms_granted={} socket_1ms_timeout_us={} thermal=unavailable nic_rssi=unavailable dscp=not_requested ap_wmm=unverified",
+        "os=windows process_priority_readback={priority} input_thread_priority_readback={thread} mmcss_pro_audio_granted={} qos_query_ok={} qos_control_mask={} qos_state_mask={} timer_period_1ms_granted={} socket_1ms_timeout_us={} thermal=unavailable nic_rssi=unavailable dscp=not_requested ap_wmm=unverified",
+        MMCSS_GRANTED.load(std::sync::atomic::Ordering::Relaxed),
         ok != 0,
         state.ControlMask,
         state.StateMask,
@@ -77,6 +78,8 @@ fn socket_timeout_probe_us() -> i64 {
 
 #[cfg(windows)]
 static TIMER_PERIOD_GRANTED: AtomicBool = AtomicBool::new(false);
+#[cfg(windows)]
+static MMCSS_GRANTED: AtomicBool = AtomicBool::new(false);
 
 /// Holds a 1 ms Windows timer period while the controller runs.
 ///
@@ -231,13 +234,27 @@ pub fn install_shutdown_handler(
 #[cfg(windows)]
 pub fn raise_input_priority() {
     use windows_sys::Win32::System::Threading::{
-        GetCurrentProcess, GetCurrentThread, HIGH_PRIORITY_CLASS, SetPriorityClass,
-        SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+        AvSetMmThreadCharacteristicsW, GetCurrentProcess, GetCurrentThread, HIGH_PRIORITY_CLASS,
+        SetPriorityClass, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
     };
     let process_ok = unsafe { SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS) } != 0;
     let thread_ok = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) } != 0;
     if !process_ok || !thread_ok {
         eprintln!("warning: Windows did not grant the requested high input priority");
+    }
+    // THREAD_PRIORITY_HIGHEST in a HIGH class process is base priority 15,
+    // the same level as a game's time-critical threads. MMCSS lifts this
+    // thread into the real-time range while it runs, so a busy game cannot
+    // make a woken input thread wait a scheduler quantum. MMCSS's own
+    // SystemResponsiveness reserve still bounds what the thread may take.
+    // The registration ends with the thread (the process's main thread).
+    let mut task_index = 0_u32;
+    let task: Vec<u16> = "Pro Audio".encode_utf16().chain(Some(0)).collect();
+    let handle = unsafe { AvSetMmThreadCharacteristicsW(task.as_ptr(), &mut task_index) };
+    let mmcss_ok = !handle.is_null();
+    MMCSS_GRANTED.store(mmcss_ok, std::sync::atomic::Ordering::Relaxed);
+    if !mmcss_ok {
+        eprintln!("warning: Windows did not grant MMCSS input scheduling");
     }
     if let Err(error) = request_high_qos() {
         eprintln!("warning: Windows did not grant input HighQoS: {error}");

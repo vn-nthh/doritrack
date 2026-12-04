@@ -8,7 +8,9 @@ import java.nio.ByteOrder;
  * supplies synchronization and the monotonic clock.
  *
  * <p>Each frame is sent as an immediate pair (or once, if {@link Frame#singleCopy}), then
- * repaired every {@link #REPAIR_NANOS} until acknowledged. {@link #nextBatch} packs
+ * repaired every {@link #REPAIR_NANOS} until acknowledged. A new frame's first copy goes
+ * ahead of older frames' still-owed twins, so fresh input never waits behind insurance.
+  {@link #nextBatch} packs
  * already-queued consecutive frames in the same state into one datagram; it never waits
  * for more frames to arrive.
  */
@@ -109,10 +111,15 @@ final class SendQueue {
     Frame nextBatch(long now, int window, int maxFrames, int maxBytes) {
         long end = Math.min(tail, head + window);
         advanceImmediate(end);
-        Frame fresh = immediate < end ? at(immediate) : null;
+        // Frames owing a twin precede frames owing a first copy, and the former
+        // are few (one record's worth at most in steady play).
+        long start = immediate;
+        while (start < end && at(start).sendCount != 0) start++;
+        if (start == end) start = immediate;
+        Frame fresh = start < end ? at(start) : null;
         long retry = repairCandidate();
-        // Keep each immediate pair contiguous. Between pairs, one due repair
-        // gets priority so a missing old sequence cannot be starved by a burst.
+        // A due repair goes ahead of a first copy, alternating, so a missing
+        // old sequence cannot be starved by a burst; twins are sent first.
         if (retry >= 0 && isRepairDue(at(retry), now)
                 && (fresh == null || (!lastWasRepair && fresh.sendCount == 0))) {
             int count = 1;
@@ -132,13 +139,13 @@ final class SendQueue {
             // A first copy batches with other first copies, a twin with other twins.
             int count = 1;
             int bytes = fresh.payloadLength;
-            for (; count < maxFrames && immediate + count < end; count++) {
-                Frame next = at(immediate + count);
+            for (; count < maxFrames && start + count < end; count++) {
+                Frame next = at(start + count);
                 if (next.sendCount != fresh.sendCount || bytes + next.payloadLength > maxBytes) break;
                 bytes += next.payloadLength;
             }
             lastWasRepair = false;
-            return markBatch(immediate, count, now);
+            return markBatch(start, count, now);
         }
         batchSize = 0;
         return null;

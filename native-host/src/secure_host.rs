@@ -1073,6 +1073,7 @@ fn bind_listener_socket(listener: &ListenerInterface, port: u16) -> io::Result<U
     confine_socket(&socket, listener)?;
     request_expedited_forwarding(&socket);
     enable_receive_interface(&socket)?;
+    crate::network::ignore_port_unreachable(&socket)?;
     socket.set_broadcast(true)?;
     socket.set_read_timeout(Some(DISCOVERY_SLICE))?;
     socket.set_write_timeout(Some(WRITE_TIMEOUT))?;

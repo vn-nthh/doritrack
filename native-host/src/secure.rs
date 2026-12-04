@@ -1070,7 +1070,7 @@ mod tests {
     }
 
     #[test]
-    fn authenticated_pressure_suppression_keeps_physical_tip_and_rejects_reserved_flags() {
+    fn retired_pressure_bit_is_accepted_as_a_plain_tip_and_reserved_flags_are_rejected() {
         let (mut phone, mut host) = cipher_pair();
         let contacts = [tip(0, CONTACT_FLAG_TIP | CONTACT_FLAG_KEY_SUPPRESSED)];
         let frame = TestFrame::new(ACTION_DOWN, FRAME_FLAG_LOCKED, &contacts);
@@ -1078,7 +1078,6 @@ mod tests {
         let length = encode_test_record(0, &[frame], &mut payload);
         let frames = parse_sealed(&mut phone, &mut host, 1, &payload[..length]).unwrap();
         assert!(frames[0].contacts[0].touching());
-        assert!(frames[0].contacts[0].key_suppressed());
         payload[TOUCH_RECORD_PREFIX_SIZE + TOUCH_FRAME_HEADER_SIZE + 1] |= 0x08;
         assert_eq!(
             parse_sealed(&mut phone, &mut host, 2, &payload[..length]),

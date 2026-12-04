@@ -1,9 +1,8 @@
 use super::*;
 use crate::keyboard::KeyboardSink;
 use crate::protocol::{
-    ACTION_CANCEL, ACTION_DOWN, ACTION_MOVE, ACTION_UP, CONTACT_FLAG_INSIDE,
-    CONTACT_FLAG_KEY_SUPPRESSED, CONTACT_FLAG_TIP, FRAME_FLAG_LOCKED, FRAME_FLAG_SESSION_START,
-    MAX_CONTACTS, TouchFrame,
+    ACTION_CANCEL, ACTION_DOWN, ACTION_MOVE, ACTION_UP, CONTACT_FLAG_INSIDE, CONTACT_FLAG_TIP,
+    FRAME_FLAG_LOCKED, FRAME_FLAG_SESSION_START, MAX_CONTACTS, TouchFrame,
 };
 use crate::secure::{
     PROTOCOL_VERSION, SESSION_PARAMETERS_SIZE, TAG_SIZE, TestContact, TestFrame, encode_test_record,
@@ -636,14 +635,7 @@ fn production_receiver_reports_corruption_order_and_outcomes() {
 #[ignore = "optimized production-loop timing; run explicitly without competing builds"]
 fn production_loopback_latency() {
     for diagnostics in [false, true] {
-        for fault in [
-            "healthy",
-            "corrupt-first",
-            "first-lost",
-            "both-lost",
-            "pressure-healthy",
-            "pressure-both-lost",
-        ] {
+        for fault in ["healthy", "corrupt-first", "first-lost", "both-lost"] {
             let (connection, mut phone) = pair();
             let worker =
                 start_with_metrics(connection, MeasuredSink::new(phone.epoch), diagnostics);
@@ -651,28 +643,12 @@ fn production_loopback_latency() {
             phone.ack(0).unwrap();
             for sequence in 1..=160 {
                 let event_nanos = phone.now_nanos();
-                let pressure_case = fault.starts_with("pressure-");
-                let action = if pressure_case {
-                    match sequence % 3 {
-                        1 => ACTION_DOWN,
-                        2 => ACTION_MOVE,
-                        _ => ACTION_UP,
-                    }
-                } else if sequence % 2 == 0 {
+                let action = if sequence % 2 == 0 {
                     ACTION_UP
                 } else {
                     ACTION_DOWN
                 };
-                // Phone admission itself is exercised by PressureFilterTest. Here
-                // the real wire/host path sees a rejected brush, admission, then lift.
-                let suppressed = [TestContact {
-                    flags: TIP[0].flags | CONTACT_FLAG_KEY_SUPPRESSED,
-                    ..TIP[0]
-                }];
-                let mut sample = frame(action, event_nanos);
-                if pressure_case && action == ACTION_DOWN {
-                    sample.contacts = &suppressed;
-                }
+                let sample = frame(action, event_nanos);
                 let mut payload = [0; MAX_DATAGRAM_SIZE];
                 let payload_length = encode_test_record(event_nanos, &[sample], &mut payload);
                 let payload = &payload[..payload_length];

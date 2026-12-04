@@ -305,8 +305,6 @@ final class SetupView extends FrameLayout {
         gapRow = gap;
         list.addView(gap, wrap());
 
-        list.addView(new PressureCalibrationView(context), wrap());
-
         legacySwitch = switchControl();
         legacyRow = prefRow("Protocol v4", "No pairing. USB only.", legacySwitch);
         list.addView(legacyRow, wrap());

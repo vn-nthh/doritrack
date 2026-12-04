@@ -76,7 +76,6 @@ final class SecureTransport implements TouchTransport {
     private final ArrayBlockingQueue<int[]> submittedPattern = new ArrayBlockingQueue<>(1);
     /** The latest complete snapshot: every queued frame, heartbeat, and reconstruction. */
     private final ContactSnapshot retained = new ContactSnapshot();
-    private final PressureFilter pressureFilter;
 
     private volatile int generation;
     private volatile boolean running;
@@ -127,8 +126,6 @@ final class SecureTransport implements TouchTransport {
         this.listener = listener;
         this.transport = transport;
         credentials = new CredentialStore(this.context);
-        pressureFilter = PressureFilter.load(
-                this.context.getSharedPreferences("trackpad", Context.MODE_PRIVATE));
         wifiManager = (WifiManager) this.context.getSystemService(Context.WIFI_SERVICE);
         diagnostics = this.context.getSharedPreferences("trackpad", Context.MODE_PRIVATE)
                 .getBoolean("diagnostics", false)
@@ -239,14 +236,14 @@ final class SecureTransport implements TouchTransport {
             float[] y,
             float[] pressure,
             float[] touchMajor,
-            boolean[] touching
+            boolean[] touching,
+            boolean moreFollow
     ) {
         if (contactCount < 0 || contactCount > TouchSample.MAX_CONTACTS) {
             throw new IllegalArgumentException("Unsupported contact count: " + contactCount);
         }
         synchronized (queueLock) {
             boolean wasActiveDataPath = hasActiveDataPathLocked();
-            pressureFilter.update(action, actionPointerId, contactCount, pointerIds, pressure, touching);
             retained.copyFrom(contactCount, pointerIds, x, y, pressure, touchMajor, touching);
             activeContactCount = retained.activeCount();
             int frameFlags = (locked ? TouchSample.FRAME_FLAG_LOCKED : 0)
@@ -260,7 +257,10 @@ final class SecureTransport implements TouchTransport {
             }
             enqueueFrameLocked(action, actionPointerId, frameFlags, eventNanos, callbackNanos, retained);
             updateActivePathStateLocked(wasActiveDataPath, System.nanoTime());
-            queueLock.notifyAll();
+            // The rest of this MotionEvent's samples are already in hand and
+            // follow within microseconds; waking once lets one sealed record
+            // carry them all instead of sealing each sample separately.
+            if (!moreFollow) queueLock.notifyAll();
         }
     }
 
@@ -306,7 +306,6 @@ final class SecureTransport implements TouchTransport {
                     && localY >= 0f && localY <= 1f;
             int contactFlags = inside ? TouchSample.CONTACT_FLAG_INSIDE : 0;
             if (touching) contactFlags |= TouchSample.CONTACT_FLAG_TIP;
-            contactFlags |= pressureFilter.contactFlags(contacts.pointerIds[index], touching);
             packet.put((byte) (contacts.pointerIds[index] & 0xFF));
             packet.put((byte) contactFlags);
             packet.putShort((short) clampFixed(localX));
@@ -634,7 +633,7 @@ final class SecureTransport implements TouchTransport {
                     Frame first = unacknowledged.nextBatch(now, hostWindow,
                             SecureProtocol.MAX_FRAMES_PER_RECORD, SecureProtocol.MAX_TOUCH_FRAME_BYTES);
                     if (first != null) {
-                        payloadLength = writeRecordLocked(record, batch, now);
+                        payloadLength = writeRecordLocked(record, recordWriter ? batch : null, now);
                         logicalId = first.sequence;
                         messageType = SecureProtocol.PHONE_TOUCH;
                     } else if (isPingDueLocked(now)) {
@@ -681,6 +680,7 @@ final class SecureTransport implements TouchTransport {
     /**
      * Copies the selected batch into one touch record: the per-datagram prefix,
      * then each frame. Returns the payload length; the send time is set per attempt.
+     * {@code batch} is null when writer diagnostics are off.
      */
     private int writeRecordLocked(ByteBuffer record, BatchDiagnostics batch, long selectedAt) {
         int count = unacknowledged.batchSize();
@@ -690,12 +690,14 @@ final class SecureTransport implements TouchTransport {
         record.putLong(lastControlReceiveNanos);
         record.put((byte) count);
         while (record.position() < SecureProtocol.TOUCH_RECORD_PREFIX_SIZE) record.put((byte) 0);
-        batch.count = count;
-        batch.selectedAt = selectedAt;
+        if (batch != null) {
+            batch.count = count;
+            batch.selectedAt = selectedAt;
+        }
         for (int index = 0; index < count; index++) {
             Frame frame = unacknowledged.batchFrame(index);
             record.put(frame.payload, 0, frame.payloadLength);
-            batch.capture(index, frame);
+            if (batch != null) batch.capture(index, frame);
         }
         return record.position();
     }
