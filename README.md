@@ -25,11 +25,11 @@ files. Download the Android APK separately from the same release. Microsoft
 Store distribution uses MSIX with Microsoft's free package signing after
 certification; see the [Store packaging guide](packaging/MICROSOFT_STORE.md).
 
-- [Windows app](https://github.com/vn-nthh/holodori-phone-trackpad/releases/download/v0.5.2/Doritrack-v0.5.2-windows-x64.zip)
+- [Windows app](https://github.com/vn-nthh/doritrack/releases/download/v0.5.2/Doritrack-v0.5.2-windows-x64.zip)
 - Linux app: a ready-made download is not available yet. See the
   [Linux setup guide](LINUX_SETUP.md) if you want to build and use it now.
-- [Android app](https://github.com/vn-nthh/holodori-phone-trackpad/releases/download/v0.5.2/Doritrack-v0.5.2-android.apk)
-- [Release notes](https://github.com/vn-nthh/holodori-phone-trackpad/releases/tag/v0.5.2)
+- [Android app](https://github.com/vn-nthh/doritrack/releases/download/v0.5.2/Doritrack-v0.5.2-android.apk)
+- [Release notes](https://github.com/vn-nthh/doritrack/releases/tag/v0.5.2)
 
 **Upgrading from v0.5.0 or newer:** install the new APK over the old one. It
 keeps the phone app's settings and pairing.

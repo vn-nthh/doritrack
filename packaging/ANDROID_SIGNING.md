@@ -87,7 +87,7 @@ files as repository secrets without printing their contents. Set the repository
 explicitly before running:
 
 ```powershell
-$SigningRepo = 'vn-nthh/holodori-phone-trackpad'
+$SigningRepo = 'vn-nthh/doritrack'
 $SigningSettings = Get-Content .signing/android-release.properties -Raw | ConvertFrom-StringData
 [Convert]::ToBase64String([IO.File]::ReadAllBytes(
     (Join-Path (Get-Location) '.signing/doritrack-release.p12'))) |

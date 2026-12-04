@@ -17,9 +17,9 @@ Android スマホを、Windows 上の [hololive Dreams (holodori)](https://store
 任意の同一レーン連打の間隔調整を含みます。
 スマホと PC には、同じリリースのアプリをインストールしてください。
 
-- [Windows アプリ](https://github.com/vn-nthh/holodori-phone-trackpad/releases/download/v0.5.2/Doritrack-v0.5.2-windows-x64.zip)
-- [Android アプリ](https://github.com/vn-nthh/holodori-phone-trackpad/releases/download/v0.5.2/Doritrack-v0.5.2-android.apk)
-- [リリースノート](https://github.com/vn-nthh/holodori-phone-trackpad/releases/tag/v0.5.2)
+- [Windows アプリ](https://github.com/vn-nthh/doritrack/releases/download/v0.5.2/Doritrack-v0.5.2-windows-x64.zip)
+- [Android アプリ](https://github.com/vn-nthh/doritrack/releases/download/v0.5.2/Doritrack-v0.5.2-android.apk)
+- [リリースノート](https://github.com/vn-nthh/doritrack/releases/tag/v0.5.2)
 
 **v0.5.0 以降からの更新:** 新しい APK を上書きインストールしてください。
 スマホ側の設定とペアリングはそのまま残ります。
