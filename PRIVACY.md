@@ -92,4 +92,4 @@ We will update this policy when the app's privacy practices change and revise
 the date above.
 
 For privacy questions, contact CattWorks through the
-[Doritrack project issues page](https://github.com/vn-nthh/holodori-phone-trackpad/issues).
+[Doritrack project issues page](https://github.com/vn-nthh/doritrack/issues).

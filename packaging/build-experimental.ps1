@@ -138,14 +138,8 @@ Copy-Item $Apk $StandaloneApkPath
 Copy-Item (Join-Path $ProjectRoot "packaging\experimental\README.txt") $BundleDir
 Copy-Item (Join-Path $ProjectRoot "packaging\experimental\run-touch.cmd") $BundleDir
 Copy-Item (Join-Path $ProjectRoot "packaging\experimental\run-keys.cmd") $BundleDir
-Copy-Item (Join-Path $ProjectRoot "EXPERIMENTAL_ARCHITECTURE.md") $DocsDir
-Copy-Item (Join-Path $ProjectRoot "PROTOCOL_V6.md") $DocsDir
-Copy-Item (Join-Path $ProjectRoot "PROTOCOL_V6_TEST_VECTORS.md") $DocsDir
-Copy-Item (Join-Path $ProjectRoot "PROTOCOL_V4.md") $DocsDir
-Copy-Item (Join-Path $ProjectRoot "LATENCY_VALIDATION.md") $DocsDir
-Copy-Item (Join-Path $ProjectRoot "DIAGNOSTICS.md") $DocsDir
-New-Item -ItemType Directory -Path (Join-Path $DocsDir "docs"), (Join-Path $BundleDir "tools") | Out-Null
-Copy-Item -Recurse (Join-Path $ProjectRoot "docs\diagnostic-examples") (Join-Path $DocsDir "docs")
+Copy-Item -Recurse (Join-Path $ProjectRoot "docs\*") $DocsDir
+New-Item -ItemType Directory -Path (Join-Path $BundleDir "tools") | Out-Null
 Copy-Item (Join-Path $ProjectRoot "tools\diagnostic_report.py") (Join-Path $BundleDir "tools")
 Copy-Item (Join-Path $ProjectRoot "LICENSE") $DocsDir
 

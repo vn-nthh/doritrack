@@ -1,7 +1,7 @@
 # Protocol v6 test vectors
 
 These vectors freeze the byte-level interoperability contract between the Rust
-host and Android implementations of [protocol v6](PROTOCOL_V6.md). All
+host and Android implementations of [protocol v6](v6.md). All
 integers in protocol headers are little endian, all hexadecimal strings are
 contiguous bytes, and all private keys in this file are test data that MUST NOT
 be used outside tests.
@@ -15,7 +15,7 @@ The executable copies live in:
   record parsing.
 
 Every value that depends on the Noise prologue differs from
-[the v5 vectors](PROTOCOL_V5_TEST_VECTORS.md); the static keys, ephemeral keys,
+[the v5 vectors](../legacy/protocol-v5-test-vectors.md); the static keys, ephemeral keys,
 and XX message 1 do not.
 
 ## Fixed inputs
@@ -80,7 +80,7 @@ lane pattern     = 2, 5, 2, 5, 5, 4, 1, 5
 
 The SAS digest is
 `BLAKE2s("holodori-v5-sas" || handshake_hash || phone_random || host_random)`.
-Lane mapping applies the rejection-sampling algorithm in `PROTOCOL_V6.md` and
+Lane mapping applies the rejection-sampling algorithm in [v6.md](v6.md) and
 returns one-based lane numbers.
 
 ## Authenticated record and nonce progression

@@ -121,8 +121,10 @@ that frame through the 2 ms replay.
   deterministic and outside the launcher/UI runtime.
 - **ACK after the OS sink:** makes the retained Android queue an end-to-end
   delivery guarantee rather than a socket-delivery guarantee.
-- **Two Windows sinks:** touch mode uses sanctioned Windows Touch injection;
-  keys mode supplies the six-lane bridge and explicit slide interpolation.
+- **OS input sinks:** keyboard mode supplies the six-lane bridge, explicit slide
+  interpolation, and optional beta 2 ms same-lane re-press spacing on Windows
+  (`SendInput`) and Linux (`uinput`); Windows touch mode uses sanctioned desktop
+  Windows Touch injection as a proof of concept.
 - **Small active watchdogs:** a rhythm game cannot tolerate a key remaining
   held for seconds after link failure. The watchdogs watch committed progress,
   while idle discovery is deliberately more patient.
@@ -170,7 +172,12 @@ Reviewed 2026-09-01:
   and moving-slide interaction on PC. Treat these control observations as
   community evidence, not an official specification.
 
-The repository's normative target specifications are
-`EXPERIMENTAL_ARCHITECTURE.md` and `PROTOCOL_V6.md`. `PROTOCOL_V5.md` describes
-the published v0.5.x builds; `PROTOCOL_V4.md` is the reference for the
-explicitly selected USB-only legacy mode and the published v0.4.x builds.
+The repository's normative target specifications and engineering handbook are
+[`docs/architecture.md`](docs/architecture.md),
+[`docs/engineering/`](docs/README.md#problem-to-solution-engineering-handbook),
+and [`docs/protocol/v6.md`](docs/protocol/v6.md) (with frozen vectors in
+[`docs/protocol/v6-test-vectors.md`](docs/protocol/v6-test-vectors.md)).
+[`docs/legacy/protocol-v5.md`](docs/legacy/protocol-v5.md) describes the
+published v0.5.x builds;
+[`docs/legacy/protocol-v4.md`](docs/legacy/protocol-v4.md) is the reference for
+the explicitly selected USB-only legacy mode and the published v0.4.x builds.

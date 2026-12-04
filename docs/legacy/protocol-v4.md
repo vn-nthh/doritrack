@@ -1,10 +1,11 @@
 # Holodori lossless touch protocol v4
 
-> **Implementation status:** the authenticated protocol
-> ([v6](PROTOCOL_V6.md), [v5](PROTOCOL_V5.md) in v0.5.x) is the default
+> **Legacy specification:** the authenticated protocol
+> ([v6](../protocol/v6.md), [v5](protocol-v5.md) in v0.5.x) is the default
 > transport from v0.5.0. This USB-only protocol remains the exact reference for
-> the published v0.4.x builds, the explicitly selected legacy mode, and its
-> migration tests.
+> the published v0.4.x builds, the explicitly selected **Protocol v4** legacy
+> USB mode (`--legacy-v4`), and its migration tests. It is never exposed on a
+> Wi-Fi listener.
 
 Protocol v4 is the duplex binary protocol used by the native Windows and Linux
 hosts over Android USB tethering/RNDIS and UDP. Android retains each input
@@ -74,7 +75,8 @@ This is network confinement, not cryptographic authentication. CRC-32 detects
 corruption but does not prove identity. Any sender able to reach the host from
 the accepted USB-tether subnet can impersonate the phone and inject input.
 Pairing and authenticated framing are defined by
-[protocol v5](PROTOCOL_V5.md) and are intentionally outside this version.
+[protocol v6](../protocol/v6.md) (and historically
+[protocol v5](protocol-v5.md)) and are intentionally outside this version.
 
 Each HPT4 frame and HPA4 control record is one UDP datagram. A datagram is
 never concatenated with the next datagram for parsing, and the largest HPT4
@@ -112,12 +114,12 @@ Each contact record contains a pointer ID, inside/tip flags, signed normalized
 X/Y coordinates, normalized pressure, and normalized touch-major size. Every
 record is a complete simultaneous contact snapshot.
 
-From v0.5.1-alpha3, contact flags additionally define `0x04` as keyboard
-suppressed by optional phone pressure calibration. Physical TIP (`0x02`) stays
-intact and touch injection ignores suppression. Admission is independent per
-pointer and latched until lift, omission, or physical CANCEL, with the same
-rules as V5. Retained snapshots preserve this decision across session recovery.
-Older V4 hosts ignore this flag, so install matching phone and host builds.
+In v0.5.1-alpha3 through v0.5.2, contact flag `0x04` was temporarily used for
+optional phone pressure suppression in keyboard mode (while physical TIP `0x02`
+remained intact and touch injection ignored suppression). In v0.6, the phone
+pressure filter was removed because it could only delay presses or drop light
+taps; v0.6 senders never set `0x04`, and v0.6 hosts accept and ignore `0x04` so
+older phones still connect.
 
 ## Host-to-phone control record
 

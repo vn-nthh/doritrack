@@ -2,140 +2,140 @@
 
 # Doritrack
 
-Android スマホを、Windows 上の [hololive Dreams (holodori)](https://store.steampowered.com/app/4282500/hololive_Dreams/) 向け 6 レーン・タッチコントローラーとして使えます。
+Android スマホを、Windows または Linux 上の
+[hololive Dreams (holodori)](https://store.steampowered.com/app/4282500/hololive_Dreams/)
+向け低遅延 6 レーン・マルチタッチコントローラーとして使えるツールです。
 
-スマホでタップ、ホールド、スライド、同時押しができます。Windows アプリがそれらのタッチをレーン用キーに変換します。デフォルトのキーは `S D F J K L` です。
+タップ、ホールド、途切れないスライド、複数の指による同時押しをスマホで行い、PC 側の通常のキーボード入力（デフォルト `S D F J K L`）へ変換します。
 
-> これは非公式のコミュニティ製ツールです。COVER Corp.、hololive production、QualiArts とは一切関係ありません。
+> これは非公式のコミュニティ製ツールです。COVER Corp.、hololive production、QualiArts とは一切関係ありません。通常の OS キーボード入力を送るだけで、ゲームのプロセスを開いたり、読んだり、変更したりはしません。
 
 ## ダウンロード
 
-安定版は **v0.5.1** です。
+公開済みの最新安定版は **v0.5.2** です（認証付き USB / Wi-Fi 接続、ペアリング、親指モード、切断からの高速復帰、任意の 2 ms 同一レーン連打間隔調整、スキーマ 2 診断機能を搭載）。PC アプリと Android アプリは**必ず同じリリース**をインストールしてください。
 
-認証付き USB/Wi-Fi 接続、ペアリング、親指モード、遅延の改善に加え、
-任意の筆圧キャリブレーションとセッション診断を含みます。
-スマホと PC には、同じリリースのアプリをインストールしてください。
+> **このブランチについての注意:** このリポジトリ内のドキュメントは、開発中の **v0.6（`protocol-v6`）** 実装を基準に記述しています。v0.6 では 1-RTT セッション開始、マルチフレームレコード、選択的 ACK により通信負荷を削減し、以前の任意筆圧フィルターを廃止しました。プロトコル v6 は v0.5.x と通信互換性がありません（v0.6 リリース時は両端末を同時に更新してください）が、v0.5.x で完了したペアリングはそのまま引き継げます。
 
-- [Windows アプリ](https://github.com/vn-nthh/holodori-phone-trackpad/releases/download/v0.5.1/Doritrack-v0.5.1-windows-x64.zip)
-- [Android アプリ](https://github.com/vn-nthh/holodori-phone-trackpad/releases/download/v0.5.1/Doritrack-v0.5.1-android.apk)
-- [リリースノート](https://github.com/vn-nthh/holodori-phone-trackpad/releases/tag/v0.5.1)
+- [Windows アプリ（v0.5.2 ポータブル ZIP）](https://github.com/vn-nthh/doritrack/releases/download/v0.5.2/Doritrack-v0.5.2-windows-x64.zip)
+- [Android アプリ（v0.5.2 署名済み APK）](https://github.com/vn-nthh/doritrack/releases/download/v0.5.2/Doritrack-v0.5.2-android.apk)
+- [v0.5.2 リリースノート](https://github.com/vn-nthh/doritrack/releases/tag/v0.5.2)
+- **Linux:** ビルド済みアーカイブはまだ配布していません。`x86_64` Linux でのビルド・セットアップ方法は [Linux セットアップガイド（英語）](docs/guides/linux-setup.md) を参照してください。
+- **Microsoft Store:** MSIX 形式での配布については [Microsoft Store パッケージング（英語）](packaging/MICROSOFT_STORE.md) を参照してください。
 
-**アルファ版・v0.4.1 からの更新:** Android の署名鍵が専用のリリース鍵に変わりました。
-旧 APK を一度アンインストールし、v0.5.1 をインストールして再ペアリングしてください。
-アンインストールするとスマホ側の設定とペアリングが消去されます。
-今後、同じ鍵で署名したリリースには通常どおり更新できます。
+Windows のポータブル ZIP には Windows アプリと関連ファイルのみが含まれます。Android APK は同じリリースページから別途ダウンロードしてください。
 
-必要なもの:
+**v0.4.x や初期のデバッグ署名アルファ版からの更新:** 旧 APK を一度アンインストールしてからリリース署名済み APK をインストールし、再ペアリングしてください（アンインストール時にスマホ側の設定とペアリングが消去されます）。v0.5.0 以降は同じリリース鍵で署名されており、上書き更新できます。
 
-- Windows 10 または 11 の PC
-- Android スマホ
-- USB テザリングとデータ通信対応ケーブル、またはスマホが Wi-Fi 接続された同じプライベート LAN
+### 必要なもの
+
+- Windows 10 / 11 PC、または `x86_64` Linux PC
+- Android スマホ（Android 6.0 / API 23 以降）
+- **データ通信対応 USB ケーブル**と Android の **USB テザリング**、または両端末が接続された同じプライベート **Wi-Fi / ローカルネットワーク**
+
+USB デバッグ、スマホの root 化、専用 USB ドライバ、Android の位置情報権限は不要です。
 
 ## クイックスタート
 
-1. Windows アプリをダウンロードして解凍します。
-2. Android に APK をインストールします。
-3. USB の場合はデータケーブルで接続し、スマホの **USB テザリング** をオンにします。Wi-Fi の場合は両方の端末を同じプライベート LAN に接続します。
-4. `HolodoriUsbController.exe` を開いて管理者権限を許可し、スマホでも Doritrack を開きます。
-5. 両方で同じ接続方法を選びます。
-6. 初回は両方で **Pair** を押します。PC に表示される 8 つの番号のレーンをスマホで順にタップし、**Pattern matched** を確認してから PC で **Approve** を押します。次回からペアリングは記憶されます。
-7. 必要なら **Preferences** でレーンキーを変更し、両方で **Start** を押します。
-8. プレイエリアを調整してロックするか親指モードを選び、ゲームを開始します。
-9. 終わったら **Stop** を押します。
+### Windows
 
-USB テザリングの設定名と場所は機種によって違います。だいたい **ネットワーク**、**接続**、**ホットスポット**、**テザリング** のいずれかの下にあります。
+1. 同じリリースから Windows ZIP をダウンロードして展開し、Android APK をスマホにインストールします。
+2. 接続を準備します。
+   - **USB cable:** データ通信対応ケーブルで接続し、スマホの設定から **USB テザリング** をオンにします。
+   - **Wi-Fi:** PC とスマホを同じプライベート LAN に接続します。
+3. `HolodoriUsbController.exe` を開いて管理者権限の許可（管理者権限で動くゲームへの入力や、任意の USB ルート保護に必要）を行い、スマホでも **Doritrack** を開きます。
+4. 両方の端末で **USB cable** または **Wi-Fi** の同じ接続方法を選びます。
+5. 初回は両方で **Pair** を押します。PC に表示された 8 つの番号のレーンをスマホで順にタップし、スマホに **Pattern matched** と表示されたことを確認してから、PC で **Approve** を押します。次回からは USB / Wi-Fi のどちらでもペアリングが記憶されます。
+6. 必要に応じて **Preferences** で 6 つのレーンキー（`S D F J K L`）やオプションを変更し、両方で **Start** を押します。
+7. スマホ側でプレイエリアの位置・サイズを調整してロック（またはスマホの Preferences で **Thumb mode** を有効化）し、ゲームを開始します。
+8. 終わったら **Stop** を押します。
 
-## できること
+### Linux
 
-- タップは短いキー入力になります。
-- ホールドは指を離すまで押し続けます。指がプレイエリアの少し外へ
-  移動しても、最寄りの端のレーンを保持します。
-- スライドは通過したレーンを順に入力します。
-- 複数の指で別レーンを同時にホールドできます。
-- 切断時は押しっぱなしのキーを解放するので、キーが固まりません。
-- レーンキーは Windows アプリで変更できます。
+[Linux セットアップガイド（英語）](docs/guides/linux-setup.md) に従って初回の `/dev/uinput` グループ設定とファイアウォール設定を行ったあと、バンドルから `./HolodoriUsbController` を起動し、上記手順 4〜8 を進めてください（通常のプレイに `sudo` は不要です）。
 
-## 接続の仕組み
+## 主な機能
 
-USB テザリングがスマホと PC のあいだに小さなネットワークを作ります。Android アプリはそのリンク上で UDP を使ってタッチ更新を送ります。USB デバッグ、root、専用の USB ドライバは不要です。Wi-Fi を選ぶと、同じプライベート LAN を利用できます。Pair と Start は選択した接続方法だけを使います。
+- **タップ・ホールド・スライド・同時押し:** Android の `MotionEvent` 履歴をすべて時系列順に送信し、通過した全レーンを途切れなく（次のレーンを押してから前を離す順で）入力します。複数指の同時押しはレーンごとに参照カウントで管理されます。
+- **端レーンの保持:** 指がロック済みプレイエリアの少し外へずれても、離すまで最寄りの端レーンを押し続けます。
+- **親指モード（Thumb mode）:** スマホ画面を左右 3 レーンずつに分割し、中央の隙間幅を調整できます。隙間をまたぐスライドもレーン 3 と 4 の境界で左右対称に連続して切り替わります。
+- **安全な切断・復帰:** 切断時は押下中のキーを即座に解放し、再接続後に古いタッチが遅れて再生されるのを防ぎます。Windows ではコントローラーが異常終了した場合も、ランチャーが 6 つのレーンキーをすべて解放します。
+- **認証付きローカル通信:** プロトコル v6 は Noise XX/IK と ChaCha20-Poly1305 でセッションを認証・暗号化します。認証のない旧 **Protocol v4** は USB 専用の明示的な移行オプションとしてのみ利用できます。
 
-各更新には番号が付き、破損も検査されます。重要な更新はすぐ 2 回送られます。両方落ちた場合、スマホは約 2 ミリ秒後に再送します。PC は Windows がキーまたはタッチ操作を受け付けたあとだけ、更新を確認します。
+## コントローラー設定（Preferences）
 
-アプリはすべての指の状態を保持します。ホールド、同時押し、速いスライドを維持でき、短い再接続のあともホールドを安全に復元できます。切断後の古いタッチは捨てるので、遅れて再生されません。
+- **Keys（`S D F J K L`）:** 各枠を選択して任意の英数字 1 文字を入力します（6 つすべて重複不可）。ゲームを開く前にメモ帳などで動作を確認してください。
+- **Don't use the phone's internet** *（USB cable のみ）*: USB テザリング中に PC がスマホのモバイル回線をインターネット接続として使わないようにし、Stop 時や異常終了後の再起動時に安全に元の設定へ復元します。Linux では NetworkManager 1.44 以降と `rndis_host` が必要で、再接続後は **Check again** を使います。
+- **Separate fast same-lane taps (beta):** 同じレーンでの素早い連打や、ホールド中レーンへの別指タップを 2 ms 間隔で分離し、状態ポーリング型のゲームでも連打を認識しやすくします（スライドや別レーン同時押しは遅延させません）。
+- **Save a latency report when stopping** *（デフォルトオフ）*: スキーマ 2 のセッション診断をメモリ上で収集し、**Stop** 後にのみファイルへ保存します。停止後に **Open report folder** から開けます。Android 側の **Preferences -> Diagnostics** も有効にすると端末間の突き合わせが可能です（[診断ガイド（英語）](docs/guides/diagnostics.md)）。
+- **Protocol v4** *（USB cable のみ・デフォルトオフ）*: 認証なしの旧 USB モード。Wi-Fi では使用できません。
+- **Paired phone -> Forget:** 記憶済みペアリングを削除し、別の端末とペアリングし直せます。
 
-このツールは通常の Windows 入力を送ります。ゲームのプロセスを開いたり、読んだり、変更したりはしません。
-
-プロトコル v6 はペアリングした端末を認証し、入力を暗号化します。初回のレーンパターン照合と PC 側の承認が必要です。信頼できる PC を使い、ファイアウォールでは選択した USB またはプライベート LAN でのみ接続を許可してください。UDP ポート `42825` を公衆ネットワークへ公開しないでください。認証のない旧プロトコル v4 は、明示的なレガシー USB オプションでのみ使えます。
-
-## Windows のオプション
-
-### レーンキー
-
-各キー枠を選んで、使いたい文字または数字を押します。デフォルトは `S D F J K L` です。
-
-ゲームを開く前に、メモ帳でカスタムキーを試してください。Windows ランチャーは起動時に管理者権限を求めるため、管理者として動くゲームにも入力できます。
-
-### PC がスマホのインターネットを使わないようにする
-
-USB テザリングだと、PC がスマホをインターネット接続として使うことがあります。スマホと PC のローカル接続だけ欲しいときは **Stop the PC from using the phone's internet** をオンにしてください。
-
-ランチャーは起動時に管理者権限を求めます。Stop すると元のネットワーク設定に戻ります。ルート変更前に復旧用スナップショットも保存するため、異常終了した場合は次回起動時に復元します。
-
-ルート保護は、スマホが確認済みのテザリング用インターフェイス上で検出されてから開始します。復旧時は、Windows またはユーザーが後から追加した新しいルートを保持し、古いスナップショットのゲートウェイで置き換えません。クリーンアップ完了前に対象のテザーアダプターが取り外された場合、復旧スナップショットは保持されます。同じアダプターを再接続すると、ランチャーが所有していた設定の復元を完了できます。
-
-ステータス欄には **Waiting**、**Phone connected**、**Recovering**、**Stopping** が表示されます。**Recovering** では押下中の入力をすでに解放し、新しいスマホセッションを待っています。もう一度 **Start** を押す必要はありません。
-
-### 停止時にレイテンシレポートを保存する
-
-プレイ後にレポートが欲しい場合はこのチェックを付けたままにしてください。v0.5.1-alpha2 以降は **Stop** の後、設定の **Open report folder** から開けます。ポータブル版は `%LOCALAPPDATA%\Doritrack\Logs`、Store の MSIX 版は `%LOCALAPPDATA%\Packages\<PackageFamilyName>\LocalState\Logs` に保存されます。更新後も残りますが、MSIX 版のリセットやアンインストール前には必要なレポートを別の場所へコピーしてください。以前のバージョンのレポートは展開先の `Windows\Logs` に残ります。プレイ中はレポートを書きません。
+プレイ中のステータスは **Waiting for your phone…**、**Connected**、**Reconnecting…**（押下中キーはすでに解放済みのため Start の押し直し不要）、**Stopping…** と表示されます。
 
 ## トラブルシューティング
 
-### スマホが接続できない
+- **スマホが接続できない:** 充電専用ではなくデータ通信対応ケーブルか確認し、USB テザリングを入れ直してください。両端末が同じリリース版で、同じ接続方式を選び、**Start** 状態になっているか確認します。Wi-Fi の場合は同一プライベートサブネットでルーターの端末間通信（AP アイソレーション無効）を許可し、ファイアウォールで選択インターフェイスの UDP ポート `42825` を許可して、Doritrack の二重起動を閉じてください。
+- **Windows ランチャーが開かない:** Microsoft Edge WebView2 Runtime（通常 Windows 10/11 に同梱）をインストールまたは更新してください。
+- **メモ帳では効くがゲーム内で効かない:** Windows で `HolodoriUsbController.exe` 起動時の管理者権限プロンプトを許可してください。
+- **同じレーンの素早い連打が抜ける:** PC 側の **Preferences -> Separate fast same-lane taps (beta)** をオンにして試してください。
+- **ウイルス対策ソフトが警告を出す:** 署名のないポータブル実行ファイルは、Microsoft Defender の機械学習検知などで誤検知されることがあります。リリースページまたは ZIP 内の `SHA256SUMS.txt` と SHA-256 ハッシュを照合してください。
+- **Linux での起動・入力トラブル:** `/dev/uinput` 権限、Wayland / NVIDIA 環境の回避策、NetworkManager 確認手順は [Linux トラブルシューティング（英語）](docs/guides/linux-setup.md#troubleshooting) を参照してください。
+- **Android APK のインストールに失敗する（署名エラー）:** v0.4.x または初期のデバッグ署名アルファ版を一度アンインストールしてからリリース署名済み APK を入れ、再ペアリングしてください。
 
-- 充電専用ではなく、データ通信対応のケーブルか確認してください。
-- USB テザリングをいったんオフにして、もう一度オンにしてください。
-- Windows が新しい Ethernet または USB ネットワーク接続を作るまで待ってください。
-- 両方で同じ接続方法を選び、ペアリング後に両方で **Start** を押してください。
-- Wi-Fi の場合は同じサブネットを使い、ルーターが端末間通信を許可しているか確認してください。
-- Windows ファイアウォールで `holodori-native-host.exe` の UDP ポート `42825` を許可してください。
-- コントローラーの二重起動をやめてください。ポート `42825` を使えるのは 1 つだけです。
+## ドキュメント一覧
 
-### Windows アプリが開かない
+英語の詳細ドキュメントは [`docs/README.md`](docs/README.md) に体系的にまとめています。
 
-ランチャーは Microsoft Edge WebView2 を使います。Windows 10 / 11 には通常入っています。起動したまま閉じる場合は、WebView2 Runtime をインストールまたは更新してください。
-
-### ゲームの外ではキーが効くが、ゲーム内では効かない
-
-ゲームを管理者として動かしている場合は、コントローラーも管理者として再起動してください。
-
-### Android が APK のインストールを拒否する
-
-旧リリースとは署名鍵が異なります。古い Holodori コントローラーアプリを一度アンインストールし、v0.5.0 をインストールして再ペアリングしてください。スマホ側の設定とペアリングは消去されます。
+- **アーキテクチャ & エンジニアリング解説**（課題 -> 制約 -> 解決策 -> トレードオフ）:
+  - [システムアーキテクチャ](docs/architecture.md)
+  - [1. 入力セマンティクス](docs/engineering/input-semantics.md)
+  - [2. トランスポートと低遅延設計](docs/engineering/transport-and-latency.md)
+  - [3. セキュリティとペアリング](docs/engineering/security-and-pairing.md)
+  - [4. ホスト OS 統合とテザリング分離](docs/engineering/host-os-and-tethering.md)
+  - [5. 診断とレイテンシ検証](docs/engineering/diagnostics-and-validation.md)
+- **プロトコル仕様:**
+  - [プロトコル v6 仕様](docs/protocol/v6.md) /
+    [v6 テストベクター](docs/protocol/v6-test-vectors.md)
+  - 旧仕様: [プロトコル v5](docs/legacy/protocol-v5.md) /
+    [v5 テストベクター](docs/legacy/protocol-v5-test-vectors.md) /
+    [プロトコル v4](docs/legacy/protocol-v4.md)
+- **ガイド & ポリシー:**
+  - [Linux セットアップ](docs/guides/linux-setup.md) /
+    [診断ガイド](docs/guides/diagnostics.md) /
+    [プライバシーポリシー](PRIVACY.md)
+- **開発・パッケージング:**
+  - [Android アプリ開発ガイド](android-app/README.md) /
+    [パッケージング概要](packaging/README.md) /
+    [Android リリース署名](packaging/ANDROID_SIGNING.md) /
+    [Microsoft Store (MSIX)](packaging/MICROSOFT_STORE.md)
 
 ## 開発者向け
 
-ライブ入力経路は、ネイティブの Rust ホスト、Android アプリ、小さな Tauri ランチャーで構成されています。プロトコルは 120 Hz プレイ向けの 8.333 ms フレーム予算を前提に設計していますが、実測はスマホ、ケーブル、PC に依存します。
+ライブ入力経路は Rust ネイティブホスト（`native-host/`）、Java Android アプリ（`android-app/`）、Tauri v2 ランチャー（`tauri-launcher/`）、オフライン Python 診断ツール（`tools/`）で構成され、120 Hz の 1 フレーム（**8.333 ms**）を設計予算としています。
 
-リリース用バンドルは PowerShell からビルドします。
-
-先に [Android のリリース署名鍵](packaging/ANDROID_SIGNING.md)を設定してください。
+先に [Android リリース署名鍵](packaging/ANDROID_SIGNING.md) を設定してから、リリースバンドルをビルドします。
 
 ```powershell
+# Windows ポータブル ZIP + 署名済み APK
 .\packaging\build-experimental.ps1 `
   -CargoHome "$env:USERPROFILE\.cargo" `
   -JavaHome $env:JAVA_HOME `
   -AndroidSdk $env:ANDROID_SDK_ROOT
 ```
 
-ネイティブテストの実行:
-
-```powershell
-cargo test --manifest-path native-host\Cargo.toml --all-targets
+```sh
+# Linux x86_64 バンドル
+packaging/build-linux.sh
 ```
 
-現在のソースブランチの実装は [アーキテクチャガイド](EXPERIMENTAL_ARCHITECTURE.md)、[プロトコル v6 仕様](PROTOCOL_V6.md)、[相互運用テストベクター](PROTOCOL_V6_TEST_VECTORS.md) を参照してください。[プロトコル v4 仕様](PROTOCOL_V4.md) は公開済み v0.4.1 と明示的なレガシー USB モードの移行資料です。
+ネイティブホストのテスト実行:
+
+```sh
+cargo test --manifest-path native-host/Cargo.toml --all-targets
+```
+
+Android・ランチャー・ループバック遅延テストの実行方法は [システムアーキテクチャ](docs/architecture.md#building-and-running-tests-from-source) を参照してください。
 
 ## ライセンス
 
-[MIT](LICENSE)。このツールの利用は、ゲームの利用規約と競技ルールにも従います。
+[MIT](LICENSE)。本ツールの利用は、ゲームの利用規約および競技ルールにも従います。
