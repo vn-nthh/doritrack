@@ -1732,7 +1732,7 @@ dependencies = [
 
 [[package]]
 name = "holodori-usb-controller"
-version = "0.6.0-alpha3"
+version = "0.6.0-alpha4"
 dependencies = [
  "dbus",
  "holodori-native-host",
