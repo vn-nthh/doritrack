@@ -359,9 +359,9 @@ const SESSION_START_TIMEOUT: Duration = Duration::from_secs(5);
 const DUPLICATE_ACK_HOLDOFF: Duration = Duration::from_millis(1);
 /// Immediate redundant copies on Wi-Fi can experience ~0.5-1.5 ms of air-time
 /// jitter between Copy 1 and Copy 2, while Android's Wi-Fi Repair #1 waits
-/// 3.5 ms (and legacy v0.6 clients wait 2 ms). Holding off identical no-progress
+/// 4.0 ms (and legacy v0.6 clients wait 2 ms). Holding off identical no-progress
 /// ACKs for 2 ms on Wi-Fi suppresses jittered Copy-2 duplicate ACKs while
-/// leaving 1.5 ms of jitter margin so every genuine 3.5 ms repair (and every
+/// leaving 2.0 ms of jitter margin so every genuine 4.0 ms repair (and every
 /// 2 ms legacy repair) still triggers an immediate repeat ACK if ACK #1 was lost.
 const WIFI_DUPLICATE_ACK_HOLDOFF: Duration = Duration::from_millis(2);
 
@@ -400,20 +400,28 @@ struct SentAck {
     selective: u64,
     at: Instant,
     record_send_nanos: u64,
+    /// True once a non-progress repair arrived within the host holdoff window
+    /// and already triggered one insurance repeat ACK. Prevents a stall-recovery
+    /// burst drain (many queued repairs read microseconds apart) from flooding
+    /// redundant identical ACKs while still letting the first jitter-compressed
+    /// repair recover a lost ACK immediately.
+    burst_repeat_sent: bool,
 }
 
 impl SentAck {
-    /// Whether `next` is redundant with this ACK: same content, arrived within
-    /// the active transport's duplicate-ACK holdoff, and its authenticated
-    /// sender-attempt timestamp is also within that holdoff (so asymmetric
-    /// forward-path jitter can never make a genuine 2 ms / 3.5 ms repair look
-    /// like an immediate twin).
+    /// Whether `next` is redundant with this ACK: same content and arrived
+    /// within the active transport's duplicate-ACK holdoff, AND either:
+    /// - its authenticated sender-attempt timestamp is also within that holdoff
+    ///   (an immediate Copy-2 twin), OR
+    /// - we already emitted one burst-compressed insurance repeat ACK for this
+    ///   same ACK state inside the current holdoff window (a stall burst drain).
     fn makes_redundant(&self, next: &SentAck, holdoff: Duration) -> bool {
         let holdoff_nanos = holdoff.as_nanos().min(u64::MAX as u128) as u64;
         self.cumulative == next.cumulative
             && self.selective == next.selective
             && next.at.saturating_duration_since(self.at) < holdoff
-            && next.record_send_nanos.abs_diff(self.record_send_nanos) < holdoff_nanos
+            && (self.burst_repeat_sent
+                || next.record_send_nanos.abs_diff(self.record_send_nanos) < holdoff_nanos)
     }
 }
 
@@ -748,19 +756,27 @@ fn send_ack(
     now: Instant,
     record_send_nanos: u64,
 ) -> Result<(), SecureHostError> {
-    let ack = SentAck {
+    let mut ack = SentAck {
         cumulative: ordered.acknowledged_sequence(),
         selective: ordered.selective_ack(),
         at: now,
         record_send_nanos,
+        burst_repeat_sent: false,
     };
     let holdoff = connection.binding.duplicate_ack_holdoff();
-    if !progressed
-        && control
-            .last_ack
-            .is_some_and(|last| last.makes_redundant(&ack, holdoff))
-    {
-        return Ok(());
+    if !progressed && let Some(last) = control.last_ack {
+        if last.makes_redundant(&ack, holdoff) {
+            return Ok(());
+        }
+        // First jitter-compressed repair inside the holdoff window gets one
+        // immediate insurance ACK; subsequent buffered repeats in the same
+        // window wait until `holdoff` elapses.
+        if last.cumulative == ack.cumulative
+            && last.selective == ack.selective
+            && ack.at.saturating_duration_since(last.at) < holdoff
+        {
+            ack.burst_repeat_sent = true;
+        }
     }
     control.last_ack = Some(ack);
     let payload = control

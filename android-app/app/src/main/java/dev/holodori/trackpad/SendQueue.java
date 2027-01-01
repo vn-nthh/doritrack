@@ -17,14 +17,15 @@ import java.nio.ByteOrder;
 final class SendQueue {
     static final long REPAIR_NANOS = 2_000_000L;
     /**
-     * Healthy local Wi-Fi RTT is typically 3.0-3.5 ms, so a 2 ms gameplay repair
-     * fires before the host's first ACK can return on nearly every touch. Using
-     * 3.5 ms on Wi-Fi keeps immediate Copy 2 (zero 1-copy-loss penalty) and
-     * SACK-accelerated hole repair while eliminating ~88% of spurious Wi-Fi
-     * repairs (~46% total Wi-Fi packet reduction) and preserving full slide
-     * conservation. USB stays at {@link #REPAIR_NANOS} (2 ms).
+     * Healthy local 5 GHz Wi-Fi RTT sits around 3.0-4.0 ms (p50 ~3.2-3.5 ms,
+     * p75 ~3.6-3.8 ms), so a 2 ms or 3.5 ms gameplay repair still fires before
+     * many healthy ACKs return. Using 4.0 ms on Wi-Fi keeps immediate Copy 2
+     * (zero 1-copy-loss penalty) and SACK-accelerated hole repair while cutting
+     * spurious Wi-Fi repairs nearly in half vs 3.5 ms, preserving full slide
+     * conservation and staying inside the 8.333 ms two-copy-loss budget. USB
+     * stays at {@link #REPAIR_NANOS} (2 ms).
      */
-    static final long WIFI_REPAIR_NANOS = 3_500_000L;
+    static final long WIFI_REPAIR_NANOS = 4_000_000L;
     /**
      * Stationary-hold heartbeats sustain the 32 ms host watchdog rather than
      * carrying new note transitions. Repairing single-copy heartbeats at 5 ms

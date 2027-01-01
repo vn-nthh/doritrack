@@ -53,7 +53,15 @@ final class SecureTransport implements TouchTransport {
     private static final long HANDSHAKE_TIMEOUT_NANOS = 5_000_000_000L;
     private static final long PAIRING_TIMEOUT_NANOS = 60_000_000_000L;
     private static final long INTERFACE_REVALIDATE_NANOS = 500_000_000L;
-    private static final long IDLE_PING_NANOS = 500_000_000L;
+    static final long IDLE_PING_NANOS = 500_000_000L;
+    /**
+     * Many Android Wi-Fi firmwares drop into 802.11 Power Save after 100-200 ms
+     * of radio silence even while {@code WIFI_MODE_FULL_LOW_LATENCY} is held,
+     * causing 15-25 ms wakeup stalls on the next tap. Keeping Wi-Fi idle pings
+     * at 80 ms during an active Start session keeps the radio awake across
+     * inter-note gaps; USB stays at {@link #IDLE_PING_NANOS} (500 ms).
+     */
+    static final long WIFI_IDLE_PING_NANOS = 80_000_000L;
     private static final long IDLE_HOST_TIMEOUT_NANOS = 2_000_000_000L;
     private static final long ACTIVE_HOST_TIMEOUT_NANOS = 64_000_000L;
     private static final long MAX_GAMEPLAY_BACKLOG_NANOS = 64_000_000L;
@@ -1036,10 +1044,13 @@ final class SecureTransport implements TouchTransport {
                     continue;
                 }
                 boolean touch = messageType == SecureProtocol.PHONE_TOUCH;
-                // An idle ping is the only record still sent as a redundant pair here;
-                // touch twins are separate selections so a repair can slot between pairs.
+                // USB idle pings (500 ms) keep two redundant copies; Wi-Fi idle
+                // keepalives (80 ms, 25 chances inside the 2 s timeout) send one
+                // copy so the host does not answer a single ping with four PONGs.
+                // Touch twins are separate selections so a repair can slot between pairs.
+                int copies = touch ? 1 : idlePingCopies(transport);
                 try {
-                    for (int copy = 0; copy < (touch ? 1 : INITIAL_SEND_COPIES); copy++) {
+                    for (int copy = 0; copy < copies; copy++) {
                         long sendStarted = System.nanoTime();
                         if (touch) record.putLong(0, sendStarted);
                         boolean sendFailed = true;
@@ -1118,7 +1129,7 @@ final class SecureTransport implements TouchTransport {
         return !hasActiveDataPathLocked()
                 // The host owns the session only once CANCEL commits.
                 && highestAcknowledged != SecureProtocol.NO_ACK
-                && now - lastPingNanos >= IDLE_PING_NANOS;
+                && idlePingRemainingLocked(now) <= 0;
     }
 
     /** How long the writer may sleep before a repair, heartbeat, or ping is due. */
@@ -1127,9 +1138,57 @@ final class SecureTransport implements TouchTransport {
         if (unacknowledged.isEmpty()) {
             delay = Math.min(delay, activeContactCount > 0
                     ? heartbeat.remainingNanos(now)
-                    : IDLE_PING_NANOS - (now - lastPingNanos));
+                    : idlePingRemainingLocked(now));
         }
         return delay;
+    }
+
+    private long idlePingRemainingLocked(long now) {
+        return idlePingRemainingNanos(
+                transport,
+                lastPingNanos,
+                lastAcknowledgementProgressNanos,
+                now
+        );
+    }
+
+    static long idlePingIntervalNanos(SecureProtocol.TransportKind transport) {
+        return transport == SecureProtocol.TransportKind.WIFI
+                ? WIFI_IDLE_PING_NANOS
+                : IDLE_PING_NANOS;
+    }
+
+    static int idlePingCopies(SecureProtocol.TransportKind transport) {
+        return transport == SecureProtocol.TransportKind.WIFI ? 1 : INITIAL_SEND_COPIES;
+    }
+
+    /**
+     * Remaining wait until the next idle ping. Anchors to whichever of the last
+     * idle ping or last committed ACK progress is newer so lifting a finger does
+     * not emit a redundant ping immediately after {@code ACTION_UP} or session-start
+     * {@code CANCEL}, while still pacing pings cleanly if the host stops answering.
+     */
+    static long idlePingRemainingNanos(
+            SecureProtocol.TransportKind transport,
+            long lastPingNanos,
+            long lastAckProgressNanos,
+            long nowNanos
+    ) {
+        long anchor;
+        if (lastPingNanos == 0) {
+            anchor = lastAckProgressNanos;
+        } else if (lastAckProgressNanos == 0) {
+            anchor = lastPingNanos;
+        } else {
+            anchor = lastPingNanos - lastAckProgressNanos >= 0
+                    ? lastPingNanos
+                    : lastAckProgressNanos;
+        }
+        if (anchor == 0) return 0;
+        long elapsed = nowNanos - anchor;
+        long interval = idlePingIntervalNanos(transport);
+        if (elapsed <= 0) return interval;
+        return elapsed >= interval ? 0 : interval - elapsed;
     }
 
     /** Per-frame writer diagnostics for one batch, captured under the queue lock. */

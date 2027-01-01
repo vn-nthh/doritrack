@@ -75,6 +75,45 @@ public final class SecureTransportTest {
     }
 
     @Test
+    public void wifiIdlePingUsesEightyMsAndAnchorsToRecentAckProgress() {
+        assertEquals(80_000_000L,
+                SecureTransport.idlePingIntervalNanos(SecureProtocol.TransportKind.WIFI));
+        assertEquals(500_000_000L,
+                SecureTransport.idlePingIntervalNanos(SecureProtocol.TransportKind.USB));
+        assertEquals(1,
+                SecureTransport.idlePingCopies(SecureProtocol.TransportKind.WIFI));
+        assertEquals(2,
+                SecureTransport.idlePingCopies(SecureProtocol.TransportKind.USB));
+
+        long ackAt = 10_000_000_000L;
+        // Right after session-start CANCEL or ACTION_UP commits, do not emit an immediate ping.
+        assertEquals(80_000_000L, SecureTransport.idlePingRemainingNanos(
+                SecureProtocol.TransportKind.WIFI, 0L, ackAt, ackAt));
+        assertEquals(1L, SecureTransport.idlePingRemainingNanos(
+                SecureProtocol.TransportKind.WIFI, 0L, ackAt, ackAt + 79_999_999L));
+        assertEquals(0L, SecureTransport.idlePingRemainingNanos(
+                SecureProtocol.TransportKind.WIFI, 0L, ackAt, ackAt + 80_000_000L));
+
+        // Lifting a finger after an old idle ping anchors to the newer ACK, not the old ping.
+        long oldPing = ackAt - 1_000_000_000L;
+        assertEquals(75_000_000L, SecureTransport.idlePingRemainingNanos(
+                SecureProtocol.TransportKind.WIFI, oldPing, ackAt, ackAt + 5_000_000L));
+
+        // While idle (even if the host stops answering), subsequent pings pace from lastPingNanos.
+        long firstPing = ackAt + 80_000_000L;
+        assertEquals(50_000_000L, SecureTransport.idlePingRemainingNanos(
+                SecureProtocol.TransportKind.WIFI, firstPing, ackAt, firstPing + 30_000_000L));
+        assertEquals(0L, SecureTransport.idlePingRemainingNanos(
+                SecureProtocol.TransportKind.WIFI, firstPing, ackAt, firstPing + 80_000_000L));
+
+        // USB retains its 500 ms idle ping interval and ACK-progress anchor.
+        assertEquals(500_000_000L, SecureTransport.idlePingRemainingNanos(
+                SecureProtocol.TransportKind.USB, oldPing, ackAt, ackAt));
+        assertEquals(0L, SecureTransport.idlePingRemainingNanos(
+                SecureProtocol.TransportKind.USB, oldPing, ackAt, ackAt + 500_000_000L));
+    }
+
+    @Test
     public void stopSendsBothAbortsBeforeWakingAConnectedReceiver() throws Exception {
         assertStopSendsAborts(true);
     }

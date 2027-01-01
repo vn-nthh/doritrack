@@ -30,7 +30,7 @@ Standard networking approaches fail both ways:
 
 - **Live design budget: 8.333 ms** (one 120 Hz frame) for healthy delivery,
   corrupt-first-copy recovery, one-copy-loss recovery, and **both-immediate-copy
-  loss recovery** via the 2 ms (USB) / 3.5 ms (Wi-Fi) repair timer.
+  loss recovery** via the 2 ms (USB) / 4.0 ms (Wi-Fi) repair timer.
 - **No intentional batching, debounce, polling bridge, or wait to fill a
   packet.** Sending is always event-driven.
 - **Zero heap allocations, formatting, sorting, logging, or file I/O on the live
@@ -86,7 +86,7 @@ all 256 slots aborts the session cleanly rather than losing input history.
 - **Two immediate copies for new touch input:** Every new gameplay frame gets an
   immediate first copy and an immediate separately encrypted redundant twin
   (`IMMEDIATE_COPIES = 2`). A single lost or corrupted datagram never waits for
-  the repair timer (2 ms USB / 3.5 ms Wi-Fi).
+  the repair timer (2 ms USB / 4.0 ms Wi-Fi).
 - **First copies preempt older owed twins:** When multiple frames sit in the
   queue, `SendQueue.nextBatch()` scans ahead for `sendCount == 0` frames before
   falling back to `sendCount == 1` twins — so fresh finger landings never queue
@@ -113,7 +113,7 @@ all 256 slots aborts the session cleanly rather than losing input history.
 - **Fair transport-aware gameplay repair alternation with ordered hole
   packing:** Any gameplay frame still unacknowledged and not marked `held`
   becomes repair-eligible `2 ms` (`REPAIR_NANOS`) after its last send on USB or
-  `3.5 ms` (`WIFI_REPAIR_NANOS`) on Wi-Fi (single-copy heartbeats use `5 ms`).
+  `4.0 ms` (`WIFI_REPAIR_NANOS`) on Wi-Fi (single-copy heartbeats use `5 ms`).
   Selection and the writer's sleep calculation pick the earliest true deadline
   among eligible frames, breaking ties by sequence order, then expand backward
   first and forward across consecutive already-due unheld frames (up to `16`
@@ -134,7 +134,7 @@ sequenceDiagram
     H->>H: Buffer seq 51 behind gap (expected = 50)
     H->>A: HPA6 ACK (cumulative = 49, selective bit 0 = 1 -> holds seq 51)
     A->>A: Mark seq 51 held (stop repairing seq 51)
-    Note over A: 2 ms (USB) / 3.5 ms (Wi-Fi) elapses, or SACK triggers fast repair
+    Note over A: 2 ms (USB) / 4.0 ms (Wi-Fi) elapses, or SACK triggers fast repair
     A->>H: HPT6 Repair (seq 50 ONLY, pkt #115)
     H->>H: Commit seq 50, then drain & commit buffered seq 51
     H->>A: HPA6 ACK (cumulative = 51, selective = 0)
@@ -153,7 +153,7 @@ sequenceDiagram
   preceded the held frame's first send becomes eligible for one immediate
   single-shot fast repair (`fastRepairDue`), waking the writer immediately to
   close lost-heartbeat or lost-touch holes on SACK arrival without waiting out
-  the 2 ms / 3.5 ms / 5 ms timer (duplicate SACKs never re-trigger it, and
+  the 2 ms / 4.0 ms / 5 ms timer (duplicate SACKs never re-trigger it, and
   selective ACKs never satisfy the 64 ms progress watchdog).
 - **One ACK per record + `< 1 ms` (USB) / `< 2 ms` (Wi-Fi) twin suppression:**
   Unlike v4/v5 (which sent two redundant ACKs per frame), v6 sends **one**
@@ -163,10 +163,12 @@ sequenceDiagram
   (`2 ms` on Wi-Fi) after that identical ACK was sent, **and** its authenticated
   sender-attempt timestamp is also within that holdoff, the host treats it as
   the immediate redundant twin and suppresses the duplicate ACK. A genuine
-  repair (`2 ms` on USB, `3.5 ms` on Wi-Fi) advances the sender-attempt
-  timestamp by at least the repair interval and is always acknowledged even
-  under asymmetric forward-path jitter — so a lost ACK costs at most one repair
-  and **never** delays input that was already committed.
+  repair (`2 ms` on USB, `4.0 ms` on Wi-Fi) advances the sender-attempt
+  timestamp by at least the repair interval and gets an immediate insurance ACK
+  even under asymmetric forward-path jitter — capped at one burst-compressed
+  repeat ACK per holdoff window so a stall-recovery burst drain does not flood
+  identical ACKs, while a lost ACK still costs at most one repair and **never**
+  delays input that was already committed.
 
 ### 4. Liveness Watchdogs and Clean Failure Boundaries
 
@@ -176,12 +178,12 @@ progress**.
 
 | Timer | Owner | Trigger condition | Action |
 |---|---|---|---|
-| **2 ms (USB) / 3.5 ms (Wi-Fi)** | Android (`SendQueue`) | Gameplay frame unacked & not `held` since last send, or sooner when a SACK exposes an earlier hole | Send fresh encrypted repair (alternating fairly with new bursts) |
+| **2 ms (USB) / 4.0 ms (Wi-Fi)** | Android (`SendQueue`) | Gameplay frame unacked & not `held` since last send, or sooner when a SACK exposes an earlier hole | Send fresh encrypted repair (alternating fairly with new bursts) |
 | **5 ms** | Android (`SendQueue`) | Single-copy heartbeat unacked & not `held` for 5 ms since last send, or sooner when a SACK exposes the hole | Send fresh encrypted repair |
 | **12 ms** | Android (`SecureTransport`) | Held contacts, empty queue, 12 ms since last fresh snapshot selection | Enqueue single-copy full-state `ACTION_HEARTBEAT` |
 | **32 ms** | Host (`secure_host`) | `sink.has_active_input()` & no ordered frame committed for 32 ms | Release all OS input (`cancel_with_deadline` 8 ms), send best-effort `HOST_AUTH_ABORT`, tear down session |
 | **64 ms** | Android (`SecureTransport`) | Active path & (no cumulative ACK advance for 64 ms **OR** oldest pending frame age >= 64 ms) | Drop entire queued gameplay session, send best-effort `PHONE_AUTH_ABORT`, reconnect cleanly |
-| **500 ms** | Android & Host | Idle session after seq-0 `CANCEL` commits | Phone sends 2 `PHONE_PING` copies; host replies with 2 `HOST_PONG` copies; both revalidate interface binding every 500 ms |
+| **80 ms (Wi-Fi) / 500 ms (USB)** | Android & Host | Idle session after seq-0 `CANCEL` commits (anchored to latest ping or ACK progress) | Phone sends 1 `PHONE_PING` copy on Wi-Fi (keeps mobile Wi-Fi out of 100–200 ms PSM sleep) or 2 copies on USB; host replies with 2 `HOST_PONG` copies; both revalidate interface binding every 500 ms |
 | **2 s** | Android & Host | Idle session with no new committed frame or advancing `PING`/`PONG` ID for 2 s | Expire idle session cleanly (duplicate ping IDs never extend deadline; idle pings never extend active 32 ms/64 ms watchdogs) |
 | **5 s** | Host & Android | Handshake incomplete or seq-0 `CANCEL` uncommitted for 5 s | Abandon provisional connection |
 
@@ -299,11 +301,11 @@ stateDiagram-v2
 - **Single-copy heartbeats and transport-aware Wi-Fi repair trade-offs:**
   Losing a single heartbeat costs at most 5 ms until repair, or less when a
   selective ACK exposes the hole first (still far below the 32 ms host
-  watchdog). On Wi-Fi, repairing gameplay frames at 3.5 ms (while keeping
-  immediate Copy 2 at 0 ms and SACK fast repair) cuts total Wi-Fi packet volume
-  by ~46% because healthy 3.0–3.5 ms ACKs return before a spurious Repair #1
-  fires, at the cost of +1.5 ms if both immediate copies are simultaneously
-  lost without a later frame triggering SACK recovery. USB remains at 2 ms.
+  watchdog). On Wi-Fi, repairing gameplay frames at 4.0 ms (while keeping
+  immediate Copy 2 at 0 ms and SACK fast repair) cuts spurious Repair #1 sends
+  across typical 3.0–4.0 ms local 5 GHz RTTs at the cost of +2.0 ms if both
+  immediate copies are simultaneously lost without a later frame triggering
+  SACK recovery. USB remains at 2 ms.
 - **No dynamic congestion control.** Doritrack relies on small fixed-rate local
   traffic, selective ACKs, and hard 32 ms / 64 ms failure cutoffs rather than
   slowing down rates — because slow rhythm-game input is useless.

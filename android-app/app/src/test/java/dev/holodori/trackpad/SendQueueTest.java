@@ -275,27 +275,27 @@ public final class SendQueueTest {
     }
 
     @Test
-    public void wifiRepairIntervalWaitsThreePointFiveMillisecondsWhilePreservingImmediatePair() {
+    public void wifiRepairIntervalWaitsFourMillisecondsWhilePreservingImmediatePair() {
         SendQueue queue = new SendQueue(4, 64, SendQueue.WIFI_REPAIR_NANOS);
         SendQueue.Frame touch = queue.add(20, 40, 100);
         assertSame(touch, queue.next(100, 4));
         assertSame(touch, queue.next(150, 4));
         assertEquals(SendQueue.WIFI_REPAIR_NANOS, queue.nanosUntilSend(150, 4));
         assertNull(queue.next(2_000_150, 4));
-        assertNull(queue.next(3_500_149, 4));
-        assertEquals(1, queue.nanosUntilSend(3_500_149, 4));
-        assertSame(touch, queue.next(3_500_150, 4));
+        assertNull(queue.next(4_000_149, 4));
+        assertEquals(1, queue.nanosUntilSend(4_000_149, 4));
+        assertSame(touch, queue.next(4_000_150, 4));
         assertEquals(0, touch.repairLatenessNanos);
 
         // Single-copy heartbeats still keep their 5 ms interval on Wi-Fi.
-        SendQueue.Frame hb = queue.add(21, 40, 4_000_000);
+        SendQueue.Frame hb = queue.add(21, 40, 4_500_000);
         hb.singleCopy = true;
-        assertSame(hb, queue.next(4_000_000, 4));
-        assertNull(queue.next(4_000_000, 4));
-        // Touch repaired at 3_500_150 -> next due at 7_000_150; hb due at 9_000_000.
-        assertEquals(3_000_150, queue.nanosUntilSend(4_000_000, 4));
-        assertSame(touch, queue.next(7_000_150, 4));
-        assertSame(hb, queue.next(9_000_000, 4));
+        assertSame(hb, queue.next(4_500_000, 4));
+        assertNull(queue.next(4_500_000, 4));
+        // Touch repaired at 4_000_150 -> next due at 8_000_150; hb due at 9_500_000.
+        assertEquals(3_500_150, queue.nanosUntilSend(4_500_000, 4));
+        assertSame(touch, queue.next(8_000_150, 4));
+        assertSame(hb, queue.next(9_500_000, 4));
     }
 
     @Test
@@ -309,7 +309,7 @@ public final class SendQueueTest {
         assertSame(slide2, queue.next(350_000, 4));
 
         // Host reports holding seq 31 at 1.5 ms -> seq 30 repairs immediately
-        // instead of waiting for the 3.5 ms Wi-Fi timer.
+        // instead of waiting for the 4.0 ms Wi-Fi timer.
         assertTrue(queue.markHeld(31));
         assertEquals(0, queue.nanosUntilSend(1_500_000, 4));
         assertSame(slide1, queue.next(1_500_000, 4));
@@ -328,13 +328,13 @@ public final class SendQueueTest {
         long actualCopy2Send = 2_100_000L;
         queue.recordActualSendTime(40, 1, actualCopy2Send);
 
-        // At t = 3.6 ms (3.5 ms after selection, only 1.5 ms after actual wire send),
-        // repair must NOT fire prematurely inside the host's 2 ms Wi-Fi holdoff.
-        assertNull(queue.next(3_600_000L, 4));
-        assertEquals(2_000_000L, queue.nanosUntilSend(3_600_000L, 4));
+        // At t = 4.1 ms (4.0 ms after selection, only 2.0 ms after actual wire send),
+        // repair must NOT fire prematurely after preemption shifted Copy 2.
+        assertNull(queue.next(4_100_000L, 4));
+        assertEquals(2_000_000L, queue.nanosUntilSend(4_100_000L, 4));
 
-        // Repair fires cleanly 3.5 ms after Copy 2's actual wire timestamp (t = 5.6 ms),
-        // preserving full 3.5 ms authenticated wire separation.
+        // Repair fires cleanly 4.0 ms after Copy 2's actual wire timestamp (t = 6.1 ms),
+        // preserving full 4.0 ms authenticated wire separation.
         assertNull(queue.next(actualCopy2Send + SendQueue.WIFI_REPAIR_NANOS - 1, 4));
         assertSame(touch, queue.next(actualCopy2Send + SendQueue.WIFI_REPAIR_NANOS, 4));
         assertEquals(0, touch.repairLatenessNanos);

@@ -11,7 +11,7 @@ use std::mem::ManuallyDrop;
 
 /// Android's `SendQueue.REPAIR_NANOS` (USB) and `SendQueue.WIFI_REPAIR_NANOS` (Wi-Fi).
 const ANDROID_REPAIR_INTERVAL: Duration = Duration::from_millis(2);
-const ANDROID_WIFI_REPAIR_INTERVAL: Duration = Duration::from_micros(3_500);
+const ANDROID_WIFI_REPAIR_INTERVAL: Duration = Duration::from_millis(4);
 const SESSION: u64 = 9;
 
 const TIP: [TestContact; 1] = [TestContact {
@@ -452,12 +452,12 @@ fn wifi_duplicate_ack_holdoff_suppresses_jittered_twin_but_acks_repair() {
         "Wi-Fi jittered twin within 2 ms holdoff should not send a repeat ACK"
     );
 
-    // 2. Asymmetric forward-path delay: Copy 1 arrived late (at 3.0 ms) and its
-    //    ACK was lost; genuine 3.5 ms Repair #1 arrives fast at 4.5 ms (only
+    // 2. Asymmetric forward-path delay: Copy 1 arrived late (at 3.5 ms) and its
+    //    ACK was lost; genuine 4.0 ms Repair #1 arrives fast at 5.0 ms (only
     //    1.5 ms after Copy 1's host ACK). Authenticated sender-attempt timing
-    //    (+3.5 ms >= 2 ms) proves it is a repair and emits an ACK immediately.
+    //    (+4.0 ms >= 2 ms) proves it is a repair and emits one insurance ACK immediately.
     let t_repair = t0 + Duration::from_micros(1_500);
-    let send_repair = send0 + 3_500_000;
+    let send_repair = send0 + 4_000_000;
     send_ack(
         &mut harness.connection,
         &harness.ordered,
@@ -472,11 +472,33 @@ fn wifi_duplicate_ack_holdoff_suppresses_jittered_twin_but_acks_repair() {
     assert_eq!(
         harness.phone.drain_acks(),
         [0],
-        "Wi-Fi 3.5 ms repair compressed by asymmetric jitter must still recover a lost ACK"
+        "Wi-Fi 4.0 ms repair compressed by asymmetric jitter must still recover a lost ACK"
     );
 
-    // 3. Once host-side WIFI_DUPLICATE_ACK_HOLDOFF (2 ms) has elapsed, even a
-    //    record with an unchanged sender timestamp recovers lost feedback.
+    // 3. Stall burst drain: additional queued repairs for the same ACK state
+    //    read microseconds later inside the same 2 ms host holdoff window are
+    //    suppressed instead of flooding redundant ACKs back to the router.
+    for burst_index in 1..=5_u64 {
+        send_ack(
+            &mut harness.connection,
+            &harness.ordered,
+            &mut harness.metrics,
+            &mut harness.state,
+            SESSION,
+            false,
+            t_repair + Duration::from_micros(20 * burst_index),
+            send_repair + 4_000_000 * burst_index,
+        )
+        .unwrap();
+    }
+    assert!(
+        harness.phone.drain_acks().is_empty(),
+        "stall burst drain must not emit more than one repeat ACK per holdoff window"
+    );
+
+    // 4. Once host-side WIFI_DUPLICATE_ACK_HOLDOFF (2 ms) has elapsed after the
+    //    burst repeat ACK, even a record with an unchanged sender timestamp
+    //    recovers lost feedback and resets the burst cap.
     send_ack(
         &mut harness.connection,
         &harness.ordered,
