@@ -17,6 +17,7 @@ MASK = (1 << 64) - 1
 MAX_BYTES = 64 * 1024 * 1024
 MAX_EVENTS = 300_000
 BUDGET = 8_333_333
+ATTEMPT_FLAG_SINGLE_COPY = 1 << 7
 ANDROID_REASONS = {
     1: "Android dispatch timestamp age", 2: "Repair attempted (forward or ACK loss possible)",
     4: "Android queue/send/repair deadline budget", 8: "Android seal/socket send failed",
@@ -24,6 +25,10 @@ ANDROID_REASONS = {
     64: "frame discarded/not queued or watchdog expired", 128: "authenticated session failed",
     256: "control datagram discarded", 512: "environment constraint observed; causality unproven",
 }
+
+
+def is_repair_attempt(row):
+    return row[6] >= (2 if (row[11] & ATTEMPT_FLAG_SINGLE_COPY) else 3)
 
 
 def key(row):
@@ -107,6 +112,7 @@ def frame_report(frame_key, phone, host):
     h = sorted(host, key=lambda r: r[1])
     queued = next((r for r in p if r[0] == 20), None)
     attempts = [r for r in p if r[0] == 21]
+    first = next((r for r in attempts if r[6] == 1), None)
     retired = next((r for r in p if r[0] == 23), None)
     discarded = next((r for r in p if r[0] == 24), None)
     receive = next((r for r in h if r[0] == 1), None)
@@ -115,6 +121,12 @@ def frame_report(frame_key, phone, host):
     matching_attempts = [r for r in attempts if receive and r[4] == receive[6]]
     winner = matching_attempts[0] if len(matching_attempts) == 1 else None
     findings = []
+    # Host records echo the phone's attempt start. Compare intervals on each
+    # clock separately, even when there is no Android report to join.
+    if receive and receive[6] > 0 and any(
+            r[0] == 13 and r[6] - receive[6] >= 10_000_000
+            and 0 <= r[1] - receive[1] < 1_000_000 for r in h):
+        findings.append("attempts started at least 10 ms apart and were read within 1 ms at the host")
     if failed:
         code = failed[6] if failed[6] < 1 << 63 else failed[6] - (1 << 64)
         findings.append(f"host OS sink failed: error={code}, retries={failed[5]}")
@@ -126,24 +138,29 @@ def frame_report(frame_key, phone, host):
         findings.append("host committed, but sender abandoned before observing its ACK; input was not lost at host")
     elif discarded:
         findings.append("sender abandoned frame; host outcome requires retained host evidence")
-    if winner and winner[6] >= 3:
+    if winner and is_repair_attempt(winner):
         findings.append("first host delivery matched a repair attempt")
-    elif attempts and any(r[6] >= 3 for r in attempts):
+    elif attempts and any(is_repair_attempt(r) for r in attempts):
         findings.append("repair occurred; ACK loss or forward loss remains possible")
     if queued and duration(queued[5], queued[4]) is not None and queued[5] - queued[4] > BUDGET:
         findings.append("Android callback received an already-aged current/historical sample")
-    if retired and attempts and retired[1] - attempts[0][4] > BUDGET and accepted:
+    if retired and first and retired[1] - first[4] > BUDGET and accepted:
         findings.append("sender completion tail includes ACK generation/return-path/sender scheduling; compare host outcome")
     flags = queued[6] if queued else receive[9] if receive else retired[7] if retired else None
     outcome = "OS accepted" if accepted else "OS sink failed" if failed else "sender ACK confirms prior OS acceptance" if retired else "sender discarded; host outcome unknown" if discarded else "unknown (bounded evidence)"
     return {"session": f"{frame_key[0]:016x}", "sequence": frame_key[1], "sample_flags": flags,
             "outcome": outcome, "findings": findings,
-            "winning_copy": ("first" if winner[6] == 1 else "redundant" if winner[6] == 2 else "repair") if winner else "ambiguous timestamp" if matching_attempts else "unavailable",
+            "winning_copy": ("first" if winner[6] == 1 else "repair" if is_repair_attempt(winner) else "redundant") if winner else "ambiguous timestamp" if matching_attempts else "unavailable",
             "timing_ns": {
                 "phone_event": queued[4] if queued else receive[4] if receive else None,
                 "phone_callback": queued[5] if queued else receive[5] if receive else None,
-                "phone_first_attempt": attempts[0][4] if attempts else None,
+                "phone_callback_to_queue": duration(queued[1], queued[5]) if queued else None,
+                "phone_queue_to_first_selection": (duration(first[10], first[5]) if first
+                                                  else duration(retired[8], retired[4]) if retired else None),
+                "phone_first_selection_to_attempt": duration(first[4], first[10]) if first else None,
+                "phone_first_attempt": first[4] if first else None,
                 "phone_winning_attempt": winner[4] if winner else None,
+                "phone_winning_seal_and_send": duration(winner[8], winner[4]) if winner else None,
                 "host_receive": receive[1] if receive else None,
                 "host_sink_ready": (accepted or failed)[4] if accepted or failed else None,
                 "host_sink_outcome": (accepted or failed)[1] if accepted or failed else None,
@@ -152,7 +169,7 @@ def frame_report(frame_key, phone, host):
                 "host_receive_to_ready": duration((accepted or failed)[4], receive[1]) if receive and (accepted or failed) else None,
                 "host_sink_attempts": duration((accepted or failed)[1], (accepted or failed)[4]) if accepted or failed else None,
                 "phone_event_to_ack_upper_bound": duration(retired[1], retired[5]) if retired else None,
-                "phone_first_attempt_to_ack": duration(retired[1], attempts[0][4]) if retired and attempts else None},
+                "phone_first_attempt_to_ack": duration(retired[1], first[4]) if retired and first else None},
             "phone_events": p, "host_events": h}
 
 

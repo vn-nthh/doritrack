@@ -41,9 +41,17 @@ final class TrackpadView extends View {
     private static final byte POINTER_NONE = 0;
     private static final byte POINTER_CAPTURED = 1;
     private static final byte POINTER_IGNORED = 2;
+    private static final int INITIAL_MOVE_BATCH_CAPACITY = 16;
     private final TouchTransport transport;
     private final boolean thumbMode;
     private final float thumbGap;
+    private final float thumbLeft;
+    private final float thumbRight;
+    private final float thumbBridgeLeft;
+    private final float thumbBridgeRight;
+    private final float thumbLeftScale;
+    private final float thumbMidScale;
+    private final float thumbRightScale;
     private final SharedPreferences preferences;
     private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final RectF lockButton = new RectF();
@@ -51,6 +59,8 @@ final class TrackpadView extends View {
     private final RectF lockBody = new RectF();
     private final RectF lockShackle = new RectF();
     private final byte[] pointerDisposition = new byte[MAX_POINTERS];
+    private final int[] capturedPointerIndices =
+            new int[TouchSample.MAX_CONTACTS];
     private final int[] framePointerIds =
             new int[TouchSample.MAX_CONTACTS];
     private final float[] frameX =
@@ -63,6 +73,15 @@ final class TrackpadView extends View {
             new float[TouchSample.MAX_CONTACTS];
     private final boolean[] frameTouching =
             new boolean[TouchSample.MAX_CONTACTS];
+    private long[] batchEventNanos = new long[INITIAL_MOVE_BATCH_CAPACITY];
+    private float[] batchX =
+            new float[INITIAL_MOVE_BATCH_CAPACITY * TouchSample.MAX_CONTACTS];
+    private float[] batchY =
+            new float[INITIAL_MOVE_BATCH_CAPACITY * TouchSample.MAX_CONTACTS];
+    private float[] batchPressure =
+            new float[INITIAL_MOVE_BATCH_CAPACITY * TouchSample.MAX_CONTACTS];
+    private float[] batchTouchMajor =
+            new float[INITIAL_MOVE_BATCH_CAPACITY * TouchSample.MAX_CONTACTS];
     private final String[] laneLabels = new String[16];
 
     private float zoneX = 0.50f;
@@ -81,6 +100,7 @@ final class TrackpadView extends View {
     private float transformSin;
     private float inverseZonePixelWidth = 1f;
     private float inverseZonePixelHeight = 1f;
+    private float inverseSizeScale = 1f;
     private int editType = EDIT_NONE;
     private int editHandle = HANDLE_NONE;
     private int gesturePointerA = -1;
@@ -99,6 +119,9 @@ final class TrackpadView extends View {
     private final PointF lastCornerA = new PointF();
     private final PointF lastCornerB = new PointF();
     private final PointF startMidpoint = new PointF();
+    private final int[] windowLocation = new int[2];
+    private float windowOffsetX;
+    private float windowOffsetY;
 
     TrackpadView(Context context, TouchTransport transport) {
         this(context, transport, false, ThumbTransform.DEFAULT_GAP);
@@ -114,6 +137,14 @@ final class TrackpadView extends View {
         this.transport = transport;
         this.thumbMode = thumbMode;
         this.thumbGap = ThumbTransform.clampGap(thumbGap);
+        this.thumbLeft = ThumbTransform.leftEnd(this.thumbGap);
+        this.thumbRight = ThumbTransform.rightStart(this.thumbGap);
+        this.thumbBridgeLeft = 0.5f - ThumbTransform.BRIDGE_HALF_SPAN;
+        this.thumbBridgeRight = 0.5f + ThumbTransform.BRIDGE_HALF_SPAN;
+        this.thumbLeftScale = this.thumbBridgeLeft / this.thumbLeft;
+        this.thumbMidScale = (this.thumbBridgeRight - this.thumbBridgeLeft)
+                / (this.thumbRight - this.thumbLeft);
+        this.thumbRightScale = (1f - this.thumbBridgeRight) / (1f - this.thumbRight);
         preferences = context.getSharedPreferences("trackpad", Context.MODE_PRIVATE);
         zoneX = preferences.getFloat("zone_x", zoneX);
         zoneY = preferences.getFloat("zone_y", zoneY);
@@ -166,7 +197,20 @@ final class TrackpadView extends View {
                 radius * 2.4f
         );
         updateZoneTransform();
+        updateWindowOffset();
         updateGestureExclusion();
+    }
+
+    @Override
+    protected void onLayout(boolean changed, int left, int top, int right, int bottom) {
+        super.onLayout(changed, left, top, right, bottom);
+        updateWindowOffset();
+    }
+
+    private void updateWindowOffset() {
+        getLocationInWindow(windowLocation);
+        windowOffsetX = windowLocation[0];
+        windowOffsetY = windowLocation[1];
     }
 
     /**
@@ -357,6 +401,33 @@ final class TrackpadView extends View {
         );
     }
 
+    /**
+     * Direct locked-play fast path invoked from {@link MainActivity#dispatchTouchEvent}
+     * to bypass DecorView/ViewGroup hit-testing and TouchTarget allocation.
+     */
+    boolean dispatchLockedTouch(MotionEvent event) {
+        if (!locked) return false;
+        long callbackNanos = System.nanoTime();
+        int action = event.getActionMasked();
+        int actionIndex = event.getActionIndex();
+        int pointerId = event.getPointerId(actionIndex);
+        if (action == MotionEvent.ACTION_DOWN
+                && Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            // Ask InputDispatcher not to align MOVE delivery to display frames.
+            requestUnbufferedDispatch(event);
+        }
+        handleLockedTouch(
+                event,
+                action,
+                actionIndex,
+                pointerId,
+                callbackNanos,
+                windowOffsetX,
+                windowOffsetY
+        );
+        return true;
+    }
+
     @Override
     public boolean onTouchEvent(MotionEvent event) {
         long callbackNanos = System.nanoTime();
@@ -375,7 +446,9 @@ final class TrackpadView extends View {
                     action,
                     actionIndex,
                     pointerId,
-                    callbackNanos
+                    callbackNanos,
+                    0f,
+                    0f
             );
         } else {
             handleEditorTouch(event, action, actionIndex, pointerId);
@@ -390,17 +463,21 @@ final class TrackpadView extends View {
             int action,
             int actionIndex,
             int pointerId,
-            long callbackNanos
+            long callbackNanos,
+            float offsetX,
+            float offsetY
     ) {
         if (action == MotionEvent.ACTION_DOWN
                 || action == MotionEvent.ACTION_POINTER_DOWN) {
-            if (lockButton.contains(event.getX(actionIndex), event.getY(actionIndex))) {
+            float localX = event.getX(actionIndex) - offsetX;
+            float localY = event.getY(actionIndex) - offsetY;
+            if (lockButton.contains(localX, localY)) {
                 lockPointerId = pointerId;
                 return;
             }
             int normalizedPointerId = pointerId & 0xFF;
             if (thumbMode && ThumbTransform.isInGap(
-                    physicalZoneX(event.getX(actionIndex), event.getY(actionIndex)),
+                    physicalZoneX(localX, localY),
                     thumbGap
             )) {
                 pointerDisposition[normalizedPointerId] = POINTER_IGNORED;
@@ -411,15 +488,18 @@ final class TrackpadView extends View {
                     event,
                     TouchSample.ACTION_DOWN,
                     pointerId,
-                    callbackNanos
+                    callbackNanos,
+                    offsetX,
+                    offsetY
             );
         } else if (action == MotionEvent.ACTION_MOVE) {
-            if (hasCapturedPointer(event)) sendMoveFrames(event, callbackNanos);
+            sendMoveFrames(event, callbackNanos, offsetX, offsetY);
         } else if (action == MotionEvent.ACTION_UP
                 || action == MotionEvent.ACTION_POINTER_UP) {
             if (pointerId == lockPointerId) {
                 if (lockButton.contains(
-                        event.getX(actionIndex), event.getY(actionIndex)
+                        event.getX(actionIndex) - offsetX,
+                        event.getY(actionIndex) - offsetY
                 )) {
                     setLocked(false);
                 }
@@ -435,7 +515,9 @@ final class TrackpadView extends View {
                     event,
                     TouchSample.ACTION_UP,
                     pointerId,
-                    callbackNanos
+                    callbackNanos,
+                    offsetX,
+                    offsetY
             );
             pointerDisposition[normalizedPointerId] = POINTER_NONE;
         } else if (action == MotionEvent.ACTION_CANCEL) {
@@ -447,7 +529,9 @@ final class TrackpadView extends View {
             MotionEvent event,
             int action,
             int actionPointerId,
-            long callbackNanos
+            long callbackNanos,
+            float offsetX,
+            float offsetY
     ) {
         sendFrame(
                 event,
@@ -457,61 +541,79 @@ final class TrackpadView extends View {
                 eventTimeNanos(event),
                 callbackNanos,
                 true,
-                false
+                false,
+                offsetX,
+                offsetY
         );
     }
 
     private void sendMoveFrames(
-            MotionEvent event, long callbackNanos
+            MotionEvent event, long callbackNanos, float offsetX, float offsetY
     ) {
+        int contactCount = collectCapturedPointers(event);
+        if (contactCount == 0) return;
         int historySize = event.getHistorySize();
+        int sampleCount = historySize + 1;
+        ensureMoveBatchCapacity(sampleCount, contactCount);
+        float centerX = transformCenterX + offsetX;
+        float centerY = transformCenterY + offsetY;
+        float cos = transformCos;
+        float sin = transformSin;
+        float invWidth = inverseZonePixelWidth;
+        float invHeight = inverseZonePixelHeight;
+        float invSize = inverseSizeScale;
+        boolean useThumb = thumbMode;
         // MotionEvent history is ordered by sample time. Make time the outer
         // loop so every wire record is a complete chronological contact frame.
-        for (int historyIndex = 0;
-             historyIndex < historySize;
-             historyIndex++) {
-            sendFrame(
-                    event,
-                    historyIndex,
-                    TouchSample.ACTION_MOVE,
-                    0,
-                    historicalEventTimeNanos(event, historyIndex),
-                    callbackNanos,
-                    false,
-                    true
-            );
+        for (int sampleIndex = 0; sampleIndex < sampleCount; sampleIndex++) {
+            boolean current = sampleIndex == historySize;
+            batchEventNanos[sampleIndex] = current
+                    ? eventTimeNanos(event)
+                    : historicalEventTimeNanos(event, sampleIndex);
+            int base = sampleIndex * contactCount;
+            for (int contactIndex = 0; contactIndex < contactCount; contactIndex++) {
+                int pointerIndex = capturedPointerIndices[contactIndex];
+                float screenX = current
+                        ? event.getX(pointerIndex)
+                        : event.getHistoricalX(pointerIndex, sampleIndex);
+                float screenY = current
+                        ? event.getY(pointerIndex)
+                        : event.getHistoricalY(pointerIndex, sampleIndex);
+                float pressure = current
+                        ? event.getPressure(pointerIndex)
+                        : event.getHistoricalPressure(pointerIndex, sampleIndex);
+                float major = current
+                        ? event.getTouchMajor(pointerIndex)
+                        : event.getHistoricalTouchMajor(pointerIndex, sampleIndex);
+                float dx = screenX - centerX;
+                float dy = screenY - centerY;
+                float physicalX = (dx * cos - dy * sin) * invWidth + 0.5f;
+                int slot = base + contactIndex;
+                batchX[slot] = useThumb ? mapThumbX(physicalX) : physicalX;
+                batchY[slot] = (dx * sin + dy * cos) * invHeight + 0.5f;
+                batchPressure[slot] = pressure;
+                batchTouchMajor[slot] = major * invSize;
+            }
         }
-        sendFrame(
-                event,
-                -1,
-                TouchSample.ACTION_MOVE,
-                0,
-                eventTimeNanos(event),
+        transport.offerMoveBatch(
+                sampleCount,
+                batchEventNanos,
                 callbackNanos,
-                true,
-                false
+                contactCount,
+                framePointerIds,
+                batchX,
+                batchY,
+                batchPressure,
+                batchTouchMajor
         );
     }
 
-    private void sendFrame(
-            MotionEvent event,
-            int historyIndex,
-            int action,
-            int actionPointerId,
-            long sampleEventNanos,
-            long callbackNanos,
-            boolean current,
-            boolean moreFollow
-    ) {
+    private int collectCapturedPointers(MotionEvent event) {
+        int pointerCount = event.getPointerCount();
         int contactCount = 0;
-        float sizeScale = Math.max(1f, Math.max(getWidth(), getHeight()));
-        for (int pointerIndex = 0;
-             pointerIndex < event.getPointerCount();
-             pointerIndex++) {
+        for (int pointerIndex = 0; pointerIndex < pointerCount; pointerIndex++) {
             int rawPointerId = event.getPointerId(pointerIndex);
-            if (rawPointerId == lockPointerId) {
-                continue;
-            }
+            if (rawPointerId == lockPointerId) continue;
             int normalizedPointerId = rawPointerId & 0xFF;
             if (thumbMode
                     && pointerDisposition[normalizedPointerId] != POINTER_CAPTURED) {
@@ -524,6 +626,53 @@ final class TrackpadView extends View {
                                 + " contacts"
                 );
             }
+            capturedPointerIndices[contactCount] = pointerIndex;
+            framePointerIds[contactCount] = normalizedPointerId;
+            contactCount++;
+        }
+        return contactCount;
+    }
+
+    private void ensureMoveBatchCapacity(int sampleCount, int contactCount) {
+        if (sampleCount > batchEventNanos.length) {
+            batchEventNanos = new long[sampleCount];
+        }
+        int needed = sampleCount * contactCount;
+        if (needed > batchX.length) {
+            batchX = new float[needed];
+            batchY = new float[needed];
+            batchPressure = new float[needed];
+            batchTouchMajor = new float[needed];
+        }
+    }
+
+    private float mapThumbX(float physicalX) {
+        if (physicalX <= thumbLeft) return physicalX * thumbLeftScale;
+        if (physicalX >= thumbRight) {
+            return thumbBridgeRight + (physicalX - thumbRight) * thumbRightScale;
+        }
+        return thumbBridgeLeft + (physicalX - thumbLeft) * thumbMidScale;
+    }
+
+    private void sendFrame(
+            MotionEvent event,
+            int historyIndex,
+            int action,
+            int actionPointerId,
+            long sampleEventNanos,
+            long callbackNanos,
+            boolean current,
+            boolean moreFollow,
+            float offsetX,
+            float offsetY
+    ) {
+        int contactCount = collectCapturedPointers(event);
+        int normalizedActionPointer = actionPointerId & 0xFF;
+        boolean releaseAction = action == TouchSample.ACTION_UP;
+        float centerX = transformCenterX + offsetX;
+        float centerY = transformCenterY + offsetY;
+        for (int contactIndex = 0; contactIndex < contactCount; contactIndex++) {
+            int pointerIndex = capturedPointerIndices[contactIndex];
             float screenX = current
                     ? event.getX(pointerIndex)
                     : event.getHistoricalX(pointerIndex, historyIndex);
@@ -536,25 +685,23 @@ final class TrackpadView extends View {
             float major = current
                     ? event.getTouchMajor(pointerIndex)
                     : event.getHistoricalTouchMajor(pointerIndex, historyIndex);
-            float dx = screenX - transformCenterX;
-            float dy = screenY - transformCenterY;
-            framePointerIds[contactCount] = normalizedPointerId;
+            float dx = screenX - centerX;
+            float dy = screenY - centerY;
             float physicalX = (
                     dx * transformCos - dy * transformSin
             ) * inverseZonePixelWidth + 0.5f;
-            frameX[contactCount] = thumbMode
-                    ? ThumbTransform.mapCapturedX(physicalX, thumbGap)
+            frameX[contactIndex] = thumbMode
+                    ? mapThumbX(physicalX)
                     : physicalX;
-            frameY[contactCount] = (
+            frameY[contactIndex] = (
                     dx * transformSin + dy * transformCos
             ) * inverseZonePixelHeight + 0.5f;
-            framePressure[contactCount] = pressure;
-            frameTouchMajor[contactCount] = major / sizeScale;
-            frameTouching[contactCount] = !(
-                    action == TouchSample.ACTION_UP
-                            && rawPointerId == actionPointerId
+            framePressure[contactIndex] = pressure;
+            frameTouchMajor[contactIndex] = major * inverseSizeScale;
+            frameTouching[contactIndex] = !(
+                    releaseAction
+                            && framePointerIds[contactIndex] == normalizedActionPointer
             );
-            contactCount++;
         }
 
         transport.offerFrame(
@@ -971,6 +1118,7 @@ final class TrackpadView extends View {
         transformSin = (float) Math.sin(angle);
         inverseZonePixelWidth = 1f / Math.max(1f, zoneWidth * width);
         inverseZonePixelHeight = 1f / Math.max(1f, zoneHeight * height);
+        inverseSizeScale = 1f / Math.max(width, height);
     }
 
     private float physicalZoneX(float screenX, float screenY) {
@@ -978,18 +1126,6 @@ final class TrackpadView extends View {
         float dy = screenY - transformCenterY;
         return (dx * transformCos - dy * transformSin)
                 * inverseZonePixelWidth + 0.5f;
-    }
-
-    private boolean hasCapturedPointer(MotionEvent event) {
-        for (int index = 0; index < event.getPointerCount(); index++) {
-            int pointerId = event.getPointerId(index);
-            if (pointerId != lockPointerId
-                    && (!thumbMode
-                    || pointerDisposition[pointerId & 0xFF] == POINTER_CAPTURED)) {
-                return true;
-            }
-        }
-        return false;
     }
 
     private float laneBoundaryPhysical(int lane) {

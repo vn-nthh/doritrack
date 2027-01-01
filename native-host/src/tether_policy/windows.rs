@@ -116,6 +116,7 @@ pub struct TetherPrefix {
     pub prefix_length: u8,
 }
 
+#[cfg(test)]
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct TetherSnapshot {
     prefixes: Vec<TetherPrefix>,
@@ -159,6 +160,42 @@ impl TetherBinding {
         }
     }
 
+    /// Revalidate both peer routing/identity and the bound listener IPv4
+    /// address from one Windows adapter snapshot instead of three.
+    pub fn verify_peer_and_ipv4(
+        &self,
+        peer: SocketAddr,
+        local: Ipv4Addr,
+        listener_index: u32,
+    ) -> io::Result<bool> {
+        let entries = tether_adapters_with_identities()?;
+        let has_listener = entries.iter().any(|(adapter, _)| {
+            adapter.interface_index == listener_index
+                && adapter
+                    .prefixes
+                    .iter()
+                    .any(|prefix| prefix.address == IpAddr::V4(local))
+        });
+        if !self.validate_runtime {
+            return Ok(has_listener);
+        }
+        let Some(current) = resolve_tether_binding(peer, entries)? else {
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                format!("the migrated peer {peer} is no longer on a confirmed tether route"),
+            ));
+        };
+        if !self.matches_current(&current) {
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                format!(
+                    "the migrated peer {peer} no longer uses the originally confirmed tether adapter"
+                ),
+            ));
+        }
+        Ok(has_listener)
+    }
+
     fn matches_current(&self, current: &Self) -> bool {
         self.interface_index == current.interface_index
             && same_adapter_instance(&self.adapter, &current.adapter)
@@ -182,33 +219,32 @@ impl TetherBinding {
     }
 }
 
+#[cfg(test)]
 impl TetherSnapshot {
     pub fn classify_peer(&self, peer: IpAddr) -> Option<u32> {
-        let mut matched = None;
-        for prefix in &self.prefixes {
-            if same_prefix(peer, prefix.address, prefix.prefix_length) {
-                match matched {
-                    None => matched = Some(prefix.interface_index),
-                    Some(index) if index == prefix.interface_index => {}
-                    Some(_) => return None,
-                }
-            }
-        }
-        matched
+        classify_peer_prefixes(peer, self.prefixes.iter())
     }
 
-    #[cfg(test)]
     fn from_prefixes(prefixes: Vec<TetherPrefix>) -> Self {
         Self { prefixes }
     }
 }
 
-pub fn current_tether_snapshot() -> io::Result<TetherSnapshot> {
-    let mut prefixes = Vec::new();
-    for adapter in tether_adapters()? {
-        prefixes.extend(adapter.prefixes);
+fn classify_peer_prefixes<'a>(
+    peer: IpAddr,
+    prefixes: impl IntoIterator<Item = &'a TetherPrefix>,
+) -> Option<u32> {
+    let mut matched = None;
+    for prefix in prefixes {
+        if same_prefix(peer, prefix.address, prefix.prefix_length) {
+            match matched {
+                None => matched = Some(prefix.interface_index),
+                Some(index) if index == prefix.interface_index => {}
+                Some(_) => return None,
+            }
+        }
     }
-    Ok(TetherSnapshot { prefixes })
+    matched
 }
 
 /// IPv4 addresses and interface indices that are safe to expose a v5 USB
@@ -230,14 +266,28 @@ pub fn tether_ipv4_interfaces() -> io::Result<Vec<(Ipv4Addr, u32)>> {
 }
 
 pub fn current_tether_binding(peer: SocketAddr) -> io::Result<Option<TetherBinding>> {
-    let snapshot = current_tether_snapshot()?;
-    let Some(interface_index) = snapshot.classify_peer(peer.ip()) else {
+    resolve_tether_binding(peer, tether_adapters_with_identities()?)
+}
+
+fn resolve_tether_binding(
+    peer: SocketAddr,
+    entries: Vec<(TetherAdapter, AdapterIdentity)>,
+) -> io::Result<Option<TetherBinding>> {
+    let Some(interface_index) = classify_peer_prefixes(
+        peer.ip(),
+        entries
+            .iter()
+            .flat_map(|(adapter, _)| adapter.prefixes.iter()),
+    ) else {
         return Ok(None);
     };
     if interface_index_for_peer(peer)? != interface_index {
         return Ok(None);
     }
-    let Some(adapter) = adapter_identity(interface_index)? else {
+    let Some((_, adapter)) = entries
+        .into_iter()
+        .find(|(adapter, _)| adapter.interface_index == interface_index)
+    else {
         return Ok(None);
     };
     Ok(Some(TetherBinding {
@@ -1120,6 +1170,13 @@ struct TetherAdapter {
 }
 
 fn tether_adapters() -> io::Result<Vec<TetherAdapter>> {
+    Ok(tether_adapters_with_identities()?
+        .into_iter()
+        .map(|(adapter, _)| adapter)
+        .collect())
+}
+
+fn tether_adapters_with_identities() -> io::Result<Vec<(TetherAdapter, AdapterIdentity)>> {
     let mut buffer = adapter_addresses_buffer()?;
     if buffer.is_empty() {
         return Ok(Vec::new());
@@ -1140,7 +1197,9 @@ fn tether_adapters() -> io::Result<Vec<TetherAdapter>> {
             && current.OperStatus == IfOperStatusUp
             && !adapters
                 .iter()
-                .any(|item: &TetherAdapter| item.interface_index == interface_index)
+                .any(|(item, _): &(TetherAdapter, AdapterIdentity)| {
+                    item.interface_index == interface_index
+                })
         {
             let mut prefixes = Vec::new();
             let mut unicast = current.FirstUnicastAddress;
@@ -1159,10 +1218,13 @@ fn tether_adapters() -> io::Result<Vec<TetherAdapter>> {
                 }
                 unicast = address.Next;
             }
-            adapters.push(TetherAdapter {
-                interface_index,
-                prefixes,
-            });
+            adapters.push((
+                TetherAdapter {
+                    interface_index,
+                    prefixes,
+                },
+                adapter_identity_from_raw(current, interface_index),
+            ));
         }
         adapter = current.Next;
     }
@@ -1942,6 +2004,25 @@ fn adapter_details_for_identity(
     Ok(matched)
 }
 
+fn adapter_identity_from_raw(
+    current: &IP_ADAPTER_ADDRESSES_LH,
+    interface_index: u32,
+) -> AdapterIdentity {
+    let description = unsafe { wide_string(current.Description) };
+    let friendly_name = unsafe { wide_string(current.FriendlyName) };
+    let physical_length =
+        (current.PhysicalAddressLength as usize).min(current.PhysicalAddress.len());
+    AdapterIdentity {
+        adapter_name: unsafe { ansi_string(current.AdapterName) },
+        luid: unsafe { current.Luid.Value },
+        network_guid: guid_bytes(current.NetworkGuid),
+        physical_address: current.PhysicalAddress[..physical_length].to_vec(),
+        interface_index,
+        description,
+        friendly_name,
+    }
+}
+
 fn all_adapter_details() -> io::Result<Vec<(AdapterIdentity, Vec<IpAddr>)>> {
     let mut buffer = adapter_addresses_buffer()?;
     if buffer.is_empty() {
@@ -1953,19 +2034,7 @@ fn all_adapter_details() -> io::Result<Vec<(AdapterIdentity, Vec<IpAddr>)>> {
         let current = unsafe { &*adapter };
         let current_index = unsafe { current.Anonymous1.Anonymous.IfIndex };
         if current_index != 0 {
-            let description = unsafe { wide_string(current.Description) };
-            let friendly_name = unsafe { wide_string(current.FriendlyName) };
-            let physical_length =
-                (current.PhysicalAddressLength as usize).min(current.PhysicalAddress.len());
-            let identity = AdapterIdentity {
-                adapter_name: unsafe { ansi_string(current.AdapterName) },
-                luid: unsafe { current.Luid.Value },
-                network_guid: guid_bytes(current.NetworkGuid),
-                physical_address: current.PhysicalAddress[..physical_length].to_vec(),
-                interface_index: current_index,
-                description,
-                friendly_name,
-            };
+            let identity = adapter_identity_from_raw(current, current_index);
             let mut gateways = Vec::new();
             let mut gateway = current.FirstGatewayAddress;
             while !gateway.is_null() {

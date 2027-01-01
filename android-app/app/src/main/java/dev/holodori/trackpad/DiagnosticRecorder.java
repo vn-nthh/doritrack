@@ -4,6 +4,7 @@ import java.io.File;
 import java.io.IOException;
 import java.io.PrintWriter;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLongArray;
 
 /** Numeric flight recorder. No Android APIs, logging, allocation or new locks on publication.
  * Queue-domain producers already hold SecureTransport.queueLock; writer/control have separate rings.
@@ -18,8 +19,17 @@ final class DiagnosticRecorder {
             CONTROL_DROP = 28, WATCHDOG = 29;
 
     static final class Ring {
+        // Space read, write, and dropped cursors 64 bytes apart inside an array
+        // so R8 cannot strip padding fields and hot writes avoid false sharing.
+        private static final int READ_SLOT = 0;
+        private static final int WRITE_SLOT = 8;
+        private static final int DROPPED_SLOT = 16;
+        private static final int CACHED_READ_SLOT = 0;
+        private static final int CACHED_WRITE_SLOT = 8;
+        private static final int MASK = CAPACITY - 1;
         final long[] data = new long[CAPACITY * WIDTH];
-        volatile long read, write, dropped;
+        private final AtomicLongArray cursors = new AtomicLongArray(24);
+        private final long[] localCursors = new long[16];
         long firstDropNs, lastDropNs;
         // Claimed once per writer lifetime, never per event. If an old socket
         // writer overlaps reconnection, new writer diagnostics are explicitly absent.
@@ -27,25 +37,45 @@ final class DiagnosticRecorder {
 
         void offer(long kind, long at, long session, long sequence, long a, long b,
                    long c, long d, long e, long f, long g, long h) {
-            long next = write;
-            if (next - read == CAPACITY) {
-                if (dropped == 0) firstDropNs = at;
-                lastDropNs = at;
-                dropped++; return;
+            long next = cursors.get(WRITE_SLOT);
+            if (next - localCursors[CACHED_READ_SLOT] == CAPACITY) {
+                localCursors[CACHED_READ_SLOT] = cursors.get(READ_SLOT);
+                if (next - localCursors[CACHED_READ_SLOT] == CAPACITY) {
+                    long prior = cursors.get(DROPPED_SLOT);
+                    if (prior == 0) firstDropNs = at;
+                    lastDropNs = at;
+                    cursors.lazySet(DROPPED_SLOT, prior + 1);
+                    return;
+                }
             }
-            int i = (int) (next % CAPACITY) * WIDTH;
+            int i = (int) (next & MASK) * WIDTH;
             data[i] = kind; data[i + 1] = at; data[i + 2] = session; data[i + 3] = sequence;
             data[i + 4] = a; data[i + 5] = b; data[i + 6] = c; data[i + 7] = d;
             data[i + 8] = e; data[i + 9] = f; data[i + 10] = g; data[i + 11] = h;
-            write = next + 1; // volatile publication after every field
+            cursors.lazySet(WRITE_SLOT, next + 1); // release publication after every field
         }
 
-        long nextTime() { return read == write ? Long.MAX_VALUE : data[(int) (read % CAPACITY) * WIDTH + 1]; }
+        long readCursor() { return cursors.get(READ_SLOT); }
+        long writeCursor() { return cursors.get(WRITE_SLOT); }
+        long dropped() { return cursors.get(DROPPED_SLOT); }
+
+        long nextTime() {
+            long next = cursors.get(READ_SLOT);
+            if (next == localCursors[CACHED_WRITE_SLOT]) {
+                localCursors[CACHED_WRITE_SLOT] = cursors.get(WRITE_SLOT);
+                if (next == localCursors[CACHED_WRITE_SLOT]) return Long.MAX_VALUE;
+            }
+            return data[(int) (next & MASK) * WIDTH + 1];
+        }
+
         boolean poll(long[] destination) {
-            long next = read;
-            if (next == write) return false;
-            System.arraycopy(data, (int) (next % CAPACITY) * WIDTH, destination, 0, WIDTH);
-            read = next + 1;
+            long next = cursors.get(READ_SLOT);
+            if (next == localCursors[CACHED_WRITE_SLOT]) {
+                localCursors[CACHED_WRITE_SLOT] = cursors.get(WRITE_SLOT);
+                if (next == localCursors[CACHED_WRITE_SLOT]) return false;
+            }
+            System.arraycopy(data, (int) (next & MASK) * WIDTH, destination, 0, WIDTH);
+            cursors.lazySet(READ_SLOT, next + 1);
             return true;
         }
     }
@@ -92,6 +122,12 @@ final class DiagnosticRecorder {
         if (value > BUDGET) stats[3]++;
     }
 
+    static final int ATTEMPT_FLAG_SINGLE_COPY = 1 << 7;
+
+    static boolean isRepairAttempt(long ordinal, long flags) {
+        return ordinal >= ((flags & ATTEMPT_FLAG_SINGLE_COPY) != 0 ? 2 : 3);
+    }
+
     void analyze(long[] r) {
         long at = r[1];
         observed++;
@@ -108,6 +144,7 @@ final class DiagnosticRecorder {
             // a event, b callback, c flags, d pending depth, e host window.
             if ((r[6] & 1) != 0) {
                 sample((r[6] & 2) != 0 ? 1 : 0, r[5], r[4]);
+                if ((r[6] & 2) == 0) sample(8, at, r[5]);
                 if (r[5] - r[4] > BUDGET) reasons |= 1;
             }
         } else if (kind == ATTEMPT) {
@@ -116,7 +153,7 @@ final class DiagnosticRecorder {
             sample(2, r[4], r[5]);
             sample(3, r[8], r[4]);
             repairLatenessMaxNs = Math.max(repairLatenessMaxNs, r[9]);
-            if (r[6] >= 3) { counts[0]++; reasons |= 2; }
+            if (isRepairAttempt(r[6], r[11])) { counts[0]++; reasons |= 2; }
             if (r[4] - r[5] > BUDGET || r[8] - r[4] > BUDGET || r[9] > BUDGET) reasons |= 4;
             if (r[7] != 0) reasons |= 8;
         } else if (kind == RETIRED) {
@@ -125,6 +162,9 @@ final class DiagnosticRecorder {
             sample(4, at, r[4]);
             if ((r[7] & 1) != 0) {
                 sample((r[7] & 2) != 0 ? 6 : 5, at, r[5]);
+                // Retirement carries the first selection even if the writer
+                // published its attempts late. Twins and repairs never inflate it.
+                if ((r[7] & 2) == 0) sample(9, r[8], r[4]);
                 if (at - r[5] > BUDGET) reasons |= 16;
             }
         } else if (kind == ACK) {
@@ -211,13 +251,14 @@ final class DiagnosticRecorder {
         incident[i + 9]++;
     }
 
-    long dropped() { return queue.dropped + writer.dropped; }
+    long dropped() { return queue.dropped() + writer.dropped(); }
 
     void write(File directory, String name, String environment) throws IOException {
         if (!directory.isDirectory() && !directory.mkdirs()) throw new IOException("Cannot create diagnostic directory");
         String[] metrics = {"current_dispatch_ns", "historical_dispatch_ns", "queue_to_attempt_ns",
                 "seal_and_socket_send_ns", "queued_to_cumulative_ack_ns", "current_event_to_ack_ns",
-                "historical_event_to_ack_ns", "active_ack_progress_interval_ns", "unused8", "unused9"};
+                "historical_event_to_ack_ns", "active_ack_progress_interval_ns",
+                "current_callback_to_queue_ns", "acked_current_queue_to_first_selection_ns"};
         File summary = new File(directory, name + ".txt.tmp");
         File trace = new File(directory, name + ".csv.tmp");
         try (PrintWriter out = new PrintWriter(summary, "UTF-8")) {
@@ -236,7 +277,7 @@ final class DiagnosticRecorder {
             out.println("Attempt is seal/send invocation; socket return is local submission, not NIC transmission. Repairs do not prove forward loss; ACK loss can also cause repair.");
             out.println("Counters cover the full observed run. Percentile ranks use log histogram intervals; p99 requires n>=1000, p99.9 n>=10000. Samples are correlated; no confidence claim.");
             for (int i = 0; i < counts.length; i++) out.println("event_" + i + "=" + counts[i]);
-            for (int i = 0; i < 8; i++) {
+            for (int i = 0; i < metrics.length; i++) {
                 long[] s = statistics[i];
                 out.println(metrics[i] + " n=" + s[0] + " sum_ns=" + s[1] + " max_ns=" + s[2]
                         + " sum_saturated=" + (s[1] == Long.MAX_VALUE)

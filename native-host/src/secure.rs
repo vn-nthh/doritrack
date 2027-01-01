@@ -10,11 +10,11 @@ use blake2::{Blake2s256, Digest};
 use chacha20poly1305::aead::{AeadInPlace, KeyInit};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce, Tag};
 use snow::HandshakeState;
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroize;
 
 use crate::protocol::{
     ACTION_CANCEL, ACTION_DOWN, ACTION_HEARTBEAT, ACTION_MOVE, ACTION_UP, CONTACT_FLAG_INSIDE,
-    CONTACT_FLAG_KEY_SUPPRESSED, CONTACT_FLAG_TIP, Contact, Contacts, FRAME_FLAG_HISTORICAL,
+    CONTACT_FLAG_KEY_SUPPRESSED, CONTACT_FLAG_TIP, Contact, FRAME_FLAG_HISTORICAL,
     FRAME_FLAG_LOCKED, FRAME_FLAG_SESSION_START, MAX_CONTACTS, TouchFrame,
 };
 
@@ -214,10 +214,10 @@ pub struct OpenedRecord {
     pub payload: Vec<u8>,
 }
 
-/// Directional keys and packet state for one completed Noise handshake.
+/// Directional ciphers and packet state for one completed Noise handshake.
 pub struct RecordCipher {
-    send_key: Zeroizing<[u8; 32]>,
-    receive_key: Zeroizing<[u8; 32]>,
+    send_cipher: ChaCha20Poly1305,
+    receive_cipher: ChaCha20Poly1305,
     connection_id: u64,
     next_packet_number: u64,
     replay: ReplayWindow,
@@ -241,10 +241,14 @@ impl RecordCipher {
         Ok(Self::from_keys(send_key, receive_key, connection_id))
     }
 
-    fn from_keys(send_key: [u8; 32], receive_key: [u8; 32], connection_id: u64) -> Self {
+    fn from_keys(mut send_key: [u8; 32], mut receive_key: [u8; 32], connection_id: u64) -> Self {
+        let send_cipher = ChaCha20Poly1305::new(Key::from_slice(&send_key));
+        let receive_cipher = ChaCha20Poly1305::new(Key::from_slice(&receive_key));
+        send_key.zeroize();
+        receive_key.zeroize();
         Self {
-            send_key: Zeroizing::new(send_key),
-            receive_key: Zeroizing::new(receive_key),
+            send_cipher,
+            receive_cipher,
             connection_id,
             next_packet_number: 0,
             replay: ReplayWindow::default(),
@@ -323,9 +327,9 @@ impl RecordCipher {
         bytes[RECORD_HEADER_SIZE..RECORD_HEADER_SIZE + payload.len()].copy_from_slice(payload);
         let (header, encrypted_and_tag) = bytes.split_at_mut(RECORD_HEADER_SIZE);
         let (encrypted, tag_bytes) = encrypted_and_tag.split_at_mut(payload.len());
-        let cipher = ChaCha20Poly1305::new(Key::from_slice(self.send_key.as_ref()));
         let nonce = noise_nonce(packet_number);
-        let tag = cipher
+        let tag = self
+            .send_cipher
             .encrypt_in_place_detached(Nonce::from_slice(&nonce), header, encrypted)
             .map_err(|_| WireError::EncryptFailed)?;
         tag_bytes.copy_from_slice(tag.as_slice());
@@ -366,9 +370,8 @@ impl RecordCipher {
         let payload_length = header.payload_length as usize;
         let (associated_data, encrypted_and_tag) = bytes.split_at_mut(RECORD_HEADER_SIZE);
         let (payload, tag) = encrypted_and_tag.split_at_mut(payload_length);
-        let cipher = ChaCha20Poly1305::new(Key::from_slice(self.receive_key.as_ref()));
         let nonce = noise_nonce(header.packet_number);
-        cipher
+        self.receive_cipher
             .decrypt_in_place_detached(
                 Nonce::from_slice(&nonce),
                 associated_data,
@@ -550,7 +553,7 @@ impl<'a> TouchRecord<'a> {
         };
         let mut offset = 0;
         for index in 0..count {
-            offset = record.decode_frame(index, offset)?.1;
+            offset = record.validate_frame(index, offset)?;
         }
         if offset != record.frames.len() {
             return Err(WireError::BadLength(payload.len()));
@@ -562,6 +565,62 @@ impl<'a> TouchRecord<'a> {
         self.session_id
     }
 
+    pub(crate) fn first_sequence(&self) -> u64 {
+        self.first_sequence
+    }
+
+    pub(crate) fn send_nanos(&self) -> u64 {
+        self.send_nanos
+    }
+
+    pub(crate) fn frame_count(&self) -> usize {
+        self.count
+    }
+
+    /// Advance past one previously validated frame without decoding contacts.
+    pub(crate) fn skip_frame(&self, offset: usize) -> usize {
+        let contact_count = self.frames[offset + 18] as usize;
+        offset + TOUCH_FRAME_HEADER_SIZE + contact_count * CONTACT_SIZE
+    }
+
+    /// Decode one previously validated frame directly into `frame`, touching
+    /// only the active contact slice.
+    pub(crate) fn decode_frame_into(
+        &self,
+        index: usize,
+        offset: usize,
+        frame: &mut TouchFrame,
+    ) -> usize {
+        let bytes = &self.frames[offset..];
+        let contact_count = bytes[18] as usize;
+        let length = TOUCH_FRAME_HEADER_SIZE + contact_count * CONTACT_SIZE;
+        frame.session_id = self.session_id;
+        frame.sequence = self.first_sequence + index as u64;
+        frame.phone_event_nanos = read_u64(bytes, 0);
+        frame.phone_callback_nanos = read_u64(bytes, 8);
+        frame.phone_send_nanos = self.send_nanos;
+        frame.echo_host_send_nanos = self.echo_host_send_nanos;
+        frame.phone_control_receive_nanos = self.control_receive_nanos;
+        frame.action = bytes[16];
+        frame.action_pointer_id = bytes[17];
+        frame.flags = bytes[19];
+        frame.contacts.clear();
+        for contact in bytes[TOUCH_FRAME_HEADER_SIZE..length]
+            .as_chunks::<CONTACT_SIZE>()
+            .0
+        {
+            frame.contacts.push(Contact {
+                pointer_id: contact[0],
+                flags: contact[1],
+                x: read_i16(contact, 2) as f32 / 10_000.0,
+                y: read_i16(contact, 4) as f32 / 10_000.0,
+                pressure: read_u16(contact, 6) as f32 / 65_535.0,
+                touch_major: read_u16(contact, 8) as f32 / 65_535.0,
+            });
+        }
+        offset + length
+    }
+
     pub fn frames(&self) -> TouchFrames<'a> {
         TouchFrames {
             record: *self,
@@ -570,7 +629,7 @@ impl<'a> TouchRecord<'a> {
         }
     }
 
-    fn decode_frame(&self, index: usize, offset: usize) -> Result<(TouchFrame, usize), WireError> {
+    fn validate_frame(&self, index: usize, offset: usize) -> Result<usize, WireError> {
         let bytes = &self.frames[offset.min(self.frames.len())..];
         if bytes.len() < TOUCH_FRAME_HEADER_SIZE {
             return Err(WireError::BadLength(bytes.len()));
@@ -591,44 +650,29 @@ impl<'a> TouchRecord<'a> {
         if flags & !VALID_FRAME_FLAGS != 0 {
             return Err(WireError::ReservedBits);
         }
-        let mut seen = [false; 256];
-        let mut contacts = Contacts::default();
+        validate_session_start(
+            self.first_sequence + index as u64,
+            action,
+            flags,
+            contact_count,
+        )?;
+        let mut seen = [0_u64; 4];
         for contact in bytes[TOUCH_FRAME_HEADER_SIZE..length]
             .as_chunks::<CONTACT_SIZE>()
             .0
         {
             let pointer_id = contact[0];
-            if std::mem::replace(&mut seen[pointer_id as usize], true) {
+            let word = (pointer_id >> 6) as usize;
+            let bit = 1_u64 << (pointer_id & 63);
+            if seen[word] & bit != 0 {
                 return Err(WireError::DuplicatePointer(pointer_id));
             }
-            let contact_flags = contact[1];
-            if contact_flags & !VALID_CONTACT_FLAGS != 0 {
+            seen[word] |= bit;
+            if contact[1] & !VALID_CONTACT_FLAGS != 0 {
                 return Err(WireError::ReservedBits);
             }
-            contacts.push(Contact {
-                pointer_id,
-                flags: contact_flags,
-                x: read_i16(contact, 2) as f32 / 10_000.0,
-                y: read_i16(contact, 4) as f32 / 10_000.0,
-                pressure: read_u16(contact, 6) as f32 / 65_535.0,
-                touch_major: read_u16(contact, 8) as f32 / 65_535.0,
-            });
         }
-        let frame = TouchFrame {
-            session_id: self.session_id,
-            sequence: self.first_sequence + index as u64,
-            phone_event_nanos: read_u64(bytes, 0),
-            phone_callback_nanos: read_u64(bytes, 8),
-            phone_send_nanos: self.send_nanos,
-            echo_host_send_nanos: self.echo_host_send_nanos,
-            phone_control_receive_nanos: self.control_receive_nanos,
-            action,
-            action_pointer_id: bytes[17],
-            flags,
-            contacts,
-        };
-        validate_session_start(&frame)?;
-        Ok((frame, offset + length))
+        Ok(offset + length)
     }
 }
 
@@ -646,26 +690,31 @@ impl Iterator for TouchFrames<'_> {
         if self.index == self.record.count {
             return None;
         }
-        let (frame, offset) = self
+        let mut frame = TouchFrame::default();
+        self.offset = self
             .record
-            .decode_frame(self.index, self.offset)
-            .expect("TouchRecord::parse validated every frame");
+            .decode_frame_into(self.index, self.offset, &mut frame);
         self.index += 1;
-        self.offset = offset;
         Some(frame)
     }
 }
 
-fn validate_session_start(frame: &TouchFrame) -> Result<(), WireError> {
-    if frame.sequence == 0 {
-        if frame.action != ACTION_CANCEL
-            || !frame.session_start()
-            || frame.flags != FRAME_FLAG_SESSION_START
-            || !frame.contacts.is_empty()
+fn validate_session_start(
+    sequence: u64,
+    action: u8,
+    flags: u8,
+    contact_count: usize,
+) -> Result<(), WireError> {
+    let session_start = flags & FRAME_FLAG_SESSION_START != 0;
+    if sequence == 0 {
+        if action != ACTION_CANCEL
+            || !session_start
+            || flags != FRAME_FLAG_SESSION_START
+            || contact_count != 0
         {
             return Err(WireError::BadSessionStart);
         }
-    } else if frame.session_start() {
+    } else if session_start {
         return Err(WireError::BadSessionStart);
     }
     Ok(())

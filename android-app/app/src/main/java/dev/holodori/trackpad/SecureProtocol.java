@@ -1,14 +1,14 @@
 package dev.holodori.trackpad;
 
+import com.southernstorm.noise.crypto.Blake2sMessageDigest;
 import com.southernstorm.noise.protocol.CipherState;
 import com.southernstorm.noise.protocol.CipherStatePair;
-import com.southernstorm.noise.protocol.Noise;
 
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
+import java.security.DigestException;
 import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
 import java.util.Arrays;
 
 import javax.crypto.BadPaddingException;
@@ -172,7 +172,21 @@ final class SecureProtocol {
 
     static long connectionId(byte[] handshakeHash) throws ProtocolException {
         byte[] digest = blake2s(CONNECTION_DOMAIN, handshakeHash);
-        return littleEndian(digest, digest.length).getLong();
+        return readLong(digest, 0);
+    }
+
+    static long connectionId(MessageDigest digest, byte[] handshakeHash, byte[] scratch32)
+            throws ProtocolException {
+        if (handshakeHash == null) throw new ProtocolException("missing hash input");
+        digest.reset();
+        digest.update(CONNECTION_DOMAIN);
+        digest.update(handshakeHash);
+        try {
+            digest.digest(scratch32, 0, 32);
+        } catch (DigestException error) {
+            throw new ProtocolException("BLAKE2s digest failed", error);
+        }
+        return readLong(scratch32, 0);
     }
 
     static byte[] sasCommit(int role, byte[] handshakeHash, byte[] random)
@@ -286,8 +300,10 @@ final class SecureProtocol {
 
     /** Phone-oriented split ciphers: sender is HPT6 and receiver is HPA6. */
     static final class Channel implements AutoCloseable {
-        private final CipherState sender;
-        private final CipherState receiver;
+        private final CipherState noiseSender;
+        private final CipherState noiseReceiver;
+        private final FastChaChaPoly fastSender;
+        private final FastChaChaPoly fastReceiver;
         private final Object sendLock = new Object();
         private final Object receiveLock = new Object();
         private boolean closed;
@@ -301,14 +317,36 @@ final class SecureProtocol {
 
         Channel(CipherStatePair pair, byte[] handshakeHash) throws ProtocolException {
             if (pair == null) throw new ProtocolException("missing Noise split ciphers");
-            sender = pair.getSender();
-            receiver = pair.getReceiver();
+            noiseSender = pair.getSender();
+            noiseReceiver = pair.getReceiver();
+            fastSender = null;
+            fastReceiver = null;
             connectionId = SecureProtocol.connectionId(handshakeHash);
         }
 
         Channel(CipherState sender, CipherState receiver, long connectionId) {
-            this.sender = sender;
-            this.receiver = receiver;
+            this.noiseSender = sender;
+            this.noiseReceiver = receiver;
+            this.fastSender = null;
+            this.fastReceiver = null;
+            this.connectionId = connectionId;
+        }
+
+        Channel(byte[] sendKey, byte[] receiveKey, byte[] handshakeHash) throws ProtocolException {
+            this(sendKey, receiveKey, SecureProtocol.connectionId(handshakeHash));
+        }
+
+        Channel(byte[] sendKey, byte[] receiveKey, long connectionId) throws ProtocolException {
+            if (sendKey == null || sendKey.length != 32
+                    || receiveKey == null || receiveKey.length != 32) {
+                throw new ProtocolException("invalid split cipher key");
+            }
+            this.noiseSender = null;
+            this.noiseReceiver = null;
+            this.fastSender = new FastChaChaPoly();
+            this.fastReceiver = new FastChaChaPoly();
+            this.fastSender.initializeKey(sendKey, 0);
+            this.fastReceiver.initializeKey(receiveKey, 0);
             this.connectionId = connectionId;
         }
 
@@ -378,21 +416,38 @@ final class SecureProtocol {
                 header.putShort((short) payloadLength);
                 header.putShort((short) 0);
                 System.arraycopy(sendAssociatedData, 0, output, 0, RECORD_HEADER_SIZE);
-                try {
-                    sender.setNonce(packetNumber);
-                    int encrypted = sender.encryptWithAd(
+                if (fastSender != null) {
+                    int encrypted = fastSender.encryptWithAd(
+                            packetNumber,
                             sendAssociatedData,
+                            0,
+                            RECORD_HEADER_SIZE,
                             payload,
                             0,
+                            payloadLength,
                             output,
-                            RECORD_HEADER_SIZE,
-                            payloadLength
+                            RECORD_HEADER_SIZE
                     );
                     if (encrypted != payloadLength + TAG_SIZE) {
                         throw new ProtocolException("unexpected encrypted record length");
                     }
-                } catch (ShortBufferException error) {
-                    throw new ProtocolException("record encryption failed", error);
+                } else {
+                    try {
+                        noiseSender.setNonce(packetNumber);
+                        int encrypted = noiseSender.encryptWithAd(
+                                sendAssociatedData,
+                                payload,
+                                0,
+                                output,
+                                RECORD_HEADER_SIZE,
+                                payloadLength
+                        );
+                        if (encrypted != payloadLength + TAG_SIZE) {
+                            throw new ProtocolException("unexpected encrypted record length");
+                        }
+                    } catch (ShortBufferException error) {
+                        throw new ProtocolException("record encryption failed", error);
+                    }
                 }
                 return completeLength;
             }
@@ -428,26 +483,43 @@ final class SecureProtocol {
             if (!replay.wouldAccept(header.packetNumber)) {
                 throw new ReplayException();
             }
-            System.arraycopy(bytes, 0, receiveAssociatedData, 0, RECORD_HEADER_SIZE);
-            try {
-                receiver.setNonce(header.packetNumber);
-                int opened = receiver.decryptWithAd(
-                        receiveAssociatedData,
+            if (fastReceiver != null) {
+                if (!fastReceiver.decryptWithAd(
+                        header.packetNumber,
+                        bytes,
+                        0,
+                        RECORD_HEADER_SIZE,
                         bytes,
                         RECORD_HEADER_SIZE,
+                        header.payloadLength + TAG_SIZE,
                         plaintext,
-                        0,
-                        header.payloadLength + TAG_SIZE
-                );
-                if (opened != header.payloadLength) {
-                    throw new ProtocolException("unexpected plaintext length");
+                        0
+                )) {
+                    Arrays.fill(plaintext, (byte) 0);
+                    throw new AuthenticationException();
                 }
-            } catch (BadPaddingException error) {
-                Arrays.fill(plaintext, (byte) 0);
-                throw new AuthenticationException();
-            } catch (ShortBufferException error) {
-                Arrays.fill(plaintext, (byte) 0);
-                throw new ProtocolException("record decryption failed", error);
+            } else {
+                System.arraycopy(bytes, 0, receiveAssociatedData, 0, RECORD_HEADER_SIZE);
+                try {
+                    noiseReceiver.setNonce(header.packetNumber);
+                    int opened = noiseReceiver.decryptWithAd(
+                            receiveAssociatedData,
+                            bytes,
+                            RECORD_HEADER_SIZE,
+                            plaintext,
+                            0,
+                            header.payloadLength + TAG_SIZE
+                    );
+                    if (opened != header.payloadLength) {
+                        throw new ProtocolException("unexpected plaintext length");
+                    }
+                } catch (BadPaddingException error) {
+                    Arrays.fill(plaintext, (byte) 0);
+                    throw new AuthenticationException();
+                } catch (ShortBufferException error) {
+                    Arrays.fill(plaintext, (byte) 0);
+                    throw new ProtocolException("record decryption failed", error);
+                }
             }
             replay.commit(header.packetNumber);
         }
@@ -458,8 +530,10 @@ final class SecureProtocol {
                 synchronized (receiveLock) {
                     if (closed) return;
                     closed = true;
-                    sender.destroy();
-                    receiver.destroy();
+                    if (noiseSender != null) noiseSender.destroy();
+                    if (noiseReceiver != null) noiseReceiver.destroy();
+                    if (fastSender != null) fastSender.destroy();
+                    if (fastReceiver != null) fastReceiver.destroy();
                 }
             }
         }
@@ -477,21 +551,21 @@ final class SecureProtocol {
     /** Decodes the IK message 2 payload or an ACK/PONG payload, rejecting undefined values. */
     static void decodeHostControl(byte[] bytes, int length, int maxWindow, HostControl control)
             throws ProtocolException {
-        if (length != SESSION_PARAMETERS_SIZE && length != CONTROL_PAYLOAD_SIZE) {
+        if (bytes == null || bytes.length < length
+                || (length != SESSION_PARAMETERS_SIZE && length != CONTROL_PAYLOAD_SIZE)) {
             throw new ProtocolException("invalid host control length");
         }
-        ByteBuffer payload = littleEndian(bytes, length);
-        long window = Integer.toUnsignedLong(payload.getInt());
-        int lanes = Byte.toUnsignedInt(payload.get());
-        int flags = Byte.toUnsignedInt(payload.get());
-        int reserved = Short.toUnsignedInt(payload.getShort());
+        long window = readUnsignedInt(bytes, 0);
+        int lanes = Byte.toUnsignedInt(bytes[4]);
+        int flags = Byte.toUnsignedInt(bytes[5]);
+        int reserved = readUnsignedShort(bytes, 6);
         if (window < 1 || window > maxWindow || lanes != LANE_COUNT || flags != 0 || reserved != 0) {
             throw new ProtocolException("invalid host control values");
         }
         control.receiveWindow = (int) window;
         control.laneCount = lanes;
-        control.hostSendNanos = payload.getLong();
-        control.selectiveAck = length == CONTROL_PAYLOAD_SIZE ? payload.getLong() : 0L;
+        control.hostSendNanos = readLong(bytes, 8);
+        control.selectiveAck = length == CONTROL_PAYLOAD_SIZE ? readLong(bytes, 16) : 0L;
     }
 
     static RecordHeader decodeRecordHeader(byte[] bytes, int length, byte[] magic)
@@ -527,12 +601,16 @@ final class SecureProtocol {
         header.sessionId = readLong(bytes, 16);
         header.packetNumber = readLong(bytes, 24);
         header.logicalId = readLong(bytes, 32);
-        header.flags = readUnsignedShort(bytes, 40) | ((long) readUnsignedShort(bytes, 42) << 16);
+        header.flags = readUnsignedInt(bytes, 40);
         header.payloadLength = payloadLength;
     }
 
     private static int readUnsignedShort(byte[] bytes, int offset) {
         return (bytes[offset] & 0xFF) | ((bytes[offset + 1] & 0xFF) << 8);
+    }
+
+    private static long readUnsignedInt(byte[] bytes, int offset) {
+        return readUnsignedShort(bytes, offset) | ((long) readUnsignedShort(bytes, offset + 2) << 16);
     }
 
     private static long readLong(byte[] bytes, int offset) {
@@ -544,16 +622,15 @@ final class SecureProtocol {
     }
 
     private static byte[] blake2s(byte[]... parts) throws ProtocolException {
-        try {
-            MessageDigest digest = Noise.createHash("BLAKE2s");
-            for (byte[] part : parts) {
-                if (part == null) throw new ProtocolException("missing hash input");
-                digest.update(part);
-            }
-            return digest.digest();
-        } catch (NoSuchAlgorithmException error) {
-            throw new ProtocolException("BLAKE2s unavailable", error);
+        // Instantiate Blake2sMessageDigest directly: Noise.createHash("BLAKE2s")
+        // probes JCA providers and throws+catches NoSuchAlgorithmException on
+        // Android (~2.0-3.6 ms per call) before falling back to this exact class.
+        MessageDigest digest = new Blake2sMessageDigest();
+        for (byte[] part : parts) {
+            if (part == null) throw new ProtocolException("missing hash input");
+            digest.update(part);
         }
+        return digest.digest();
     }
 
     private static void requireMagic(ByteBuffer packet, byte[] expected)

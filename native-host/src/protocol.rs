@@ -54,6 +54,10 @@ pub struct Contacts {
 }
 
 impl Contacts {
+    pub fn clear(&mut self) {
+        self.len = 0;
+    }
+
     pub fn push(&mut self, contact: Contact) {
         self.items[self.len] = contact;
         self.len += 1;
@@ -97,7 +101,7 @@ impl Contact {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct TouchFrame {
     pub session_id: u64,
     pub sequence: u64,
@@ -344,10 +348,19 @@ pub fn decode_discovery(bytes: &[u8]) -> Option<DiscoveryMessage> {
     })
 }
 
+const OCCUPANCY_WORDS: usize = MAX_REORDERED_FRAMES / 64;
+const _: () = assert!(MAX_REORDERED_FRAMES.is_power_of_two() && MAX_REORDERED_FRAMES > 64);
+
+fn slot_index(sequence: u64) -> usize {
+    sequence as usize & (MAX_REORDERED_FRAMES - 1)
+}
+
 pub struct OrderedFrames {
     session_id: Option<u64>,
     next_sequence: u64,
     buffered: Box<[Option<TouchFrame>]>,
+    buffered_count: usize,
+    occupancy: [u64; OCCUPANCY_WORDS],
     requires_session_start: bool,
 }
 
@@ -357,14 +370,38 @@ impl OrderedFrames {
             session_id: None,
             next_sequence: 0,
             buffered: vec![None; MAX_REORDERED_FRAMES].into_boxed_slice(),
+            buffered_count: 0,
+            occupancy: [0; OCCUPANCY_WORDS],
             requires_session_start: false,
         }
+    }
+
+    fn clear_buffered(&mut self) {
+        if self.buffered_count > 0 {
+            self.buffered.fill(None);
+            self.buffered_count = 0;
+            self.occupancy = [0; OCCUPANCY_WORDS];
+        }
+    }
+
+    fn is_occupied(&self, slot: usize) -> bool {
+        self.occupancy[slot / 64] & (1_u64 << (slot % 64)) != 0
+    }
+
+    fn set_occupied(&mut self, slot: usize) {
+        self.occupancy[slot / 64] |= 1_u64 << (slot % 64);
+        self.buffered_count += 1;
+    }
+
+    fn clear_occupied(&mut self, slot: usize) {
+        self.occupancy[slot / 64] &= !(1_u64 << (slot % 64));
+        self.buffered_count -= 1;
     }
 
     pub fn begin_session(&mut self, frame: &TouchFrame) {
         self.session_id = Some(frame.session_id);
         self.next_sequence = frame.sequence;
-        self.buffered.fill(None);
+        self.clear_buffered();
         self.requires_session_start = false;
     }
 
@@ -374,7 +411,7 @@ impl OrderedFrames {
     pub fn require_fresh_session(&mut self) {
         self.session_id = None;
         self.next_sequence = 0;
-        self.buffered.fill(None);
+        self.clear_buffered();
         self.requires_session_start = true;
     }
 
@@ -390,23 +427,78 @@ impl OrderedFrames {
         self.next_sequence
     }
 
+    pub fn buffered_count(&self) -> usize {
+        self.buffered_count
+    }
+
+    /// Whether `frame` can bypass the reorder ring and go straight to the sink.
+    pub(crate) fn accepts_in_order(&self, frame: &TouchFrame) -> bool {
+        if self.requires_session_start && !frame.session_start() {
+            return false;
+        }
+        match self.session_id {
+            None => true,
+            Some(current) if current == frame.session_id => {
+                frame.sequence == self.next_sequence
+                    && !self.is_occupied(slot_index(frame.sequence))
+            }
+            Some(_) => frame.session_start(),
+        }
+    }
+
+    /// Advance expected state after an in-order frame was accepted without buffering.
+    pub(crate) fn commit_in_order(&mut self, session_id: u64, sequence: u64) {
+        debug_assert!(self.session_id != Some(session_id) || sequence == self.next_sequence);
+        if self.session_id != Some(session_id) {
+            self.session_id = Some(session_id);
+            self.clear_buffered();
+            self.requires_session_start = false;
+        }
+        self.next_sequence = sequence.wrapping_add(1);
+    }
+
+    /// Whether `push` would store `frame` instead of discarding it.
+    pub(crate) fn will_buffer(&self, frame: &TouchFrame) -> bool {
+        if self.requires_session_start && !frame.session_start() {
+            return false;
+        }
+        match self.session_id {
+            None => true,
+            Some(current) if current != frame.session_id => frame.session_start(),
+            Some(_) => {
+                frame.sequence >= self.next_sequence
+                    && frame.sequence - self.next_sequence < MAX_REORDERED_FRAMES as u64
+                    && !self.is_occupied(slot_index(frame.sequence))
+            }
+        }
+    }
+
     pub fn contains_sequence(&self, sequence: u64) -> bool {
-        self.buffered[sequence as usize % MAX_REORDERED_FRAMES]
-            .as_ref()
-            .is_some_and(|frame| frame.sequence == sequence)
+        if self.buffered_count == 0
+            || sequence < self.next_sequence
+            || sequence - self.next_sequence >= MAX_REORDERED_FRAMES as u64
+        {
+            return false;
+        }
+        self.is_occupied(slot_index(sequence))
     }
 
     /// Selective ACK: bit `i` set means frame `expected + 1 + i` is buffered
     /// behind the missing expected frame, so the sender need not repair it.
     pub fn selective_ack(&self) -> u64 {
-        (0..u64::BITS).fold(0, |bits, offset| {
-            let sequence = self.next_sequence.wrapping_add(1 + u64::from(offset));
-            if self.contains_sequence(sequence) {
-                bits | 1 << offset
-            } else {
-                bits
-            }
-        })
+        if self.buffered_count == 0 {
+            return 0;
+        }
+        let start = slot_index(self.next_sequence.wrapping_add(1));
+        let word = start / 64;
+        let bit = start % 64;
+        let low = self.occupancy[word] >> bit;
+        if bit == 0 {
+            low
+        } else {
+            let next_word = (word + 1) & (OCCUPANCY_WORDS - 1);
+            low | (self.occupancy[next_word] << (64 - bit))
+        }
     }
 
     pub fn push(&mut self, frame: TouchFrame) {
@@ -431,14 +523,22 @@ impl OrderedFrames {
         if frame.sequence - self.next_sequence >= MAX_REORDERED_FRAMES as u64 {
             return;
         }
-        let slot = &mut self.buffered[frame.sequence as usize % MAX_REORDERED_FRAMES];
-        if slot.is_none() {
-            *slot = Some(frame);
+        let slot = slot_index(frame.sequence);
+        if !self.is_occupied(slot) {
+            self.buffered[slot] = Some(frame);
+            self.set_occupied(slot);
         }
     }
 
     pub fn next_ready(&self) -> Option<&TouchFrame> {
-        self.buffered[self.next_sequence as usize % MAX_REORDERED_FRAMES]
+        if self.buffered_count == 0 {
+            return None;
+        }
+        let slot = slot_index(self.next_sequence);
+        if !self.is_occupied(slot) {
+            return None;
+        }
+        self.buffered[slot]
             .as_ref()
             .filter(|frame| frame.sequence == self.next_sequence)
     }
@@ -446,12 +546,11 @@ impl OrderedFrames {
     /// Commit only after the OS sink accepted this exact frame. This is the
     /// durability boundary used for the cumulative ACK sent to Android.
     pub fn commit_ready(&mut self) -> bool {
-        if self.buffered[self.next_sequence as usize % MAX_REORDERED_FRAMES]
-            .take()
-            .is_none()
-        {
+        let slot = slot_index(self.next_sequence);
+        if !self.is_occupied(slot) || self.buffered[slot].take().is_none() {
             return false;
         }
+        self.clear_occupied(slot);
         self.next_sequence = self.next_sequence.wrapping_add(1);
         true
     }
@@ -463,17 +562,31 @@ impl Default for OrderedFrames {
     }
 }
 
-pub fn crc32(bytes: &[u8]) -> u32 {
-    let mut value = 0xffff_ffff_u32;
-    for byte in bytes {
-        value ^= u32::from(*byte);
-        for _ in 0..8 {
+const CRC32_TABLE: [u32; 256] = {
+    let mut table = [0_u32; 256];
+    let mut index = 0;
+    while index < 256 {
+        let mut value = index as u32;
+        let mut bit = 0;
+        while bit < 8 {
             value = if value & 1 != 0 {
                 (value >> 1) ^ 0xedb8_8320
             } else {
                 value >> 1
             };
+            bit += 1;
         }
+        table[index] = value;
+        index += 1;
+    }
+    table
+};
+
+pub fn crc32(bytes: &[u8]) -> u32 {
+    let mut value = 0xffff_ffff_u32;
+    for &byte in bytes {
+        let entry = CRC32_TABLE[((value ^ u32::from(byte)) & 0xff) as usize];
+        value = (value >> 8) ^ entry;
     }
     !value
 }

@@ -9,8 +9,9 @@ use crate::secure::{
 };
 use std::mem::ManuallyDrop;
 
-/// Android's `SendQueue.REPAIR_NANOS`.
+/// Android's `SendQueue.REPAIR_NANOS` (USB) and `SendQueue.WIFI_REPAIR_NANOS` (Wi-Fi).
 const ANDROID_REPAIR_INTERVAL: Duration = Duration::from_millis(2);
+const ANDROID_WIFI_REPAIR_INTERVAL: Duration = Duration::from_micros(3_500);
 const SESSION: u64 = 9;
 
 const TIP: [TestContact; 1] = [TestContact {
@@ -163,6 +164,7 @@ fn pair() -> (SecureConnection, Phone) {
         socket,
         phone_socket.local_addr().unwrap(),
         NetworkBinding::Loopback,
+        ValidationClock::new(),
         host_cipher,
         None,
     );
@@ -363,25 +365,235 @@ fn a_multi_frame_record_commits_in_order_under_one_ack() {
 #[test]
 fn immediate_twin_is_not_acked_but_a_later_repair_is() {
     let mut harness = Harness::new(false);
-    for _ in 0..2 {
-        harness.deliver_actions(0, &[ACTION_CANCEL]);
-    }
-    assert_eq!(
-        harness.phone.drain_acks(),
-        [0],
+    harness.deliver_actions(0, &[ACTION_CANCEL]);
+    assert_eq!(harness.phone.drain_acks(), [0]);
+
+    let SentAck {
+        at: first_at,
+        record_send_nanos: first_send_ns,
+        ..
+    } = harness.state.last_ack.expect("initial ACK recorded");
+
+    // Immediate redundant twin (< 1 ms host arrival and sender delta) is suppressed.
+    send_ack(
+        &mut harness.connection,
+        &harness.ordered,
+        &mut harness.metrics,
+        &mut harness.state,
+        SESSION,
+        false,
+        first_at + Duration::from_micros(400),
+        first_send_ns + 100_000,
+    )
+    .unwrap();
+    assert!(
+        harness.phone.drain_acks().is_empty(),
         "the twin must not add a second ACK"
     );
 
-    // A repair arrives at least 2 ms after its copy; model that age directly.
-    let last = harness.state.last_ack.as_mut().unwrap();
-    last.at -= DUPLICATE_ACK_HOLDOFF;
-    harness.deliver_actions(0, &[ACTION_CANCEL]);
+    // A genuine USB 2 ms repair recovers lost feedback even if host arrival jitter
+    // compressed the inter-arrival gap below 1 ms.
+    send_ack(
+        &mut harness.connection,
+        &harness.ordered,
+        &mut harness.metrics,
+        &mut harness.state,
+        SESSION,
+        false,
+        first_at + Duration::from_micros(500),
+        first_send_ns + 2_000_000,
+    )
+    .unwrap();
     assert_eq!(
         harness.phone.drain_acks(),
         [0],
         "a repair recovers lost feedback"
     );
     assert_eq!(harness.sink.sequences, [0]);
+}
+
+#[test]
+fn wifi_duplicate_ack_holdoff_suppresses_jittered_twin_but_acks_repair() {
+    let mut harness = Harness::new(false);
+    harness.connection.binding = NetworkBinding::Wifi {
+        local: Ipv4Addr::LOCALHOST,
+        peer_network: 0,
+        mask: 0,
+        interface_index: Some(1),
+    };
+    assert_eq!(
+        harness.connection.binding.duplicate_ack_holdoff(),
+        WIFI_DUPLICATE_ACK_HOLDOFF
+    );
+    harness.deliver_actions(0, &[ACTION_CANCEL]);
+    assert_eq!(harness.phone.drain_acks(), [0]);
+
+    let SentAck {
+        at: t0,
+        record_send_nanos: send0,
+        ..
+    } = harness.state.last_ack.expect("initial ACK recorded");
+
+    // 1. A Wi-Fi immediate twin (sent 200 us after Copy 1) arriving 1.5 ms later
+    //    due to air jitter is suppressed within the 2 ms Wi-Fi holdoff.
+    send_ack(
+        &mut harness.connection,
+        &harness.ordered,
+        &mut harness.metrics,
+        &mut harness.state,
+        SESSION,
+        false,
+        t0 + Duration::from_micros(1_500),
+        send0 + 200_000,
+    )
+    .unwrap();
+    assert!(
+        harness.phone.drain_acks().is_empty(),
+        "Wi-Fi jittered twin within 2 ms holdoff should not send a repeat ACK"
+    );
+
+    // 2. Asymmetric forward-path delay: Copy 1 arrived late (at 3.0 ms) and its
+    //    ACK was lost; genuine 3.5 ms Repair #1 arrives fast at 4.5 ms (only
+    //    1.5 ms after Copy 1's host ACK). Authenticated sender-attempt timing
+    //    (+3.5 ms >= 2 ms) proves it is a repair and emits an ACK immediately.
+    let t_repair = t0 + Duration::from_micros(1_500);
+    let send_repair = send0 + 3_500_000;
+    send_ack(
+        &mut harness.connection,
+        &harness.ordered,
+        &mut harness.metrics,
+        &mut harness.state,
+        SESSION,
+        false,
+        t_repair,
+        send_repair,
+    )
+    .unwrap();
+    assert_eq!(
+        harness.phone.drain_acks(),
+        [0],
+        "Wi-Fi 3.5 ms repair compressed by asymmetric jitter must still recover a lost ACK"
+    );
+
+    // 3. Once host-side WIFI_DUPLICATE_ACK_HOLDOFF (2 ms) has elapsed, even a
+    //    record with an unchanged sender timestamp recovers lost feedback.
+    send_ack(
+        &mut harness.connection,
+        &harness.ordered,
+        &mut harness.metrics,
+        &mut harness.state,
+        SESSION,
+        false,
+        t_repair + WIFI_DUPLICATE_ACK_HOLDOFF,
+        send_repair,
+    )
+    .unwrap();
+    assert_eq!(
+        harness.phone.drain_acks(),
+        [0],
+        "Wi-Fi repair at/after 2 ms holdoff must recover lost feedback"
+    );
+}
+
+#[test]
+fn late_frame_after_active_watchdog_expiry_is_rejected_and_releases_input() {
+    let (connection, mut phone) = pair();
+    let worker = start(connection, MeasuredSink::new(phone.epoch));
+    phone.touch(0, ACTION_CANCEL);
+    assert_eq!(phone.next_ack().unwrap(), (0, 0));
+    phone.touch(1, ACTION_DOWN);
+    assert_eq!(phone.next_ack().unwrap(), (1, 0));
+
+    // A duplicate at ~26 ms keeps traffic flowing without advancing committed input.
+    thread::sleep(Duration::from_millis(26));
+    phone.touch(1, ACTION_DOWN);
+
+    // Wait past the 32 ms active-input watchdog, then deliver the next expected MOVE.
+    thread::sleep(Duration::from_millis(12));
+    phone.touch(2, ACTION_MOVE);
+
+    let (sink, result) = worker.join().unwrap();
+    match result {
+        Err(SecureHostError::Io(error)) => assert_eq!(error.kind(), io::ErrorKind::TimedOut),
+        other => panic!("expected 32 ms active watchdog timeout, got {other:?}"),
+    }
+    assert_eq!(
+        sink.sequences,
+        [0, 1],
+        "frame arriving after 32 ms expiry must not commit or reset the watchdog"
+    );
+    assert!(
+        !sink.has_active_input(),
+        "watchdog expiry must release all held input"
+    );
+}
+
+#[test]
+fn pairing_discovery_and_handshake_cancel_promptly_and_ignore_premature_approve() {
+    let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    socket.set_read_timeout(Some(PAIR_WAIT_SLICE)).unwrap();
+    let listener = ListenerInterface {
+        local: Ipv4Addr::LOCALHOST,
+        netmask: Ipv4Addr::new(255, 0, 0, 0),
+        index: 1,
+        name: String::from("lo"),
+    };
+    let validation = ValidationClock::new();
+
+    // Premature Approve must be ignored while Cancel interrupts immediately.
+    let (tx, rx) = std::sync::mpsc::channel();
+    tx.send(PairCommand::Approve).unwrap();
+    assert!(check_pairing_cancel(Some(&rx)).is_ok());
+
+    tx.send(PairCommand::Approve).unwrap();
+    tx.send(PairCommand::Cancel).unwrap();
+    let started = Instant::now();
+    let res = wait_for_envelope(
+        &socket,
+        Instant::now() + PAIRING_TIMEOUT,
+        TransportKind::Wifi,
+        &listener,
+        &validation,
+        Some(&rx),
+        |_| true,
+    );
+    assert!(matches!(res, Err(SecureHostError::Cancelled)));
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "wait_for_envelope must cancel promptly, not wait out PAIRING_TIMEOUT"
+    );
+
+    // Same responsiveness during handshake step wait.
+    let (tx2, rx2) = std::sync::mpsc::channel();
+    let peer = SocketAddr::from((Ipv4Addr::LOCALHOST, 42825));
+    let binding = NetworkBinding::Loopback;
+    let cancel_thread = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(30));
+        tx2.send(PairCommand::Approve).unwrap();
+        tx2.send(PairCommand::Cancel).unwrap();
+    });
+    let started2 = Instant::now();
+    let res2 = wait_for_handshake_step(
+        &socket,
+        peer,
+        &binding,
+        Some(&rx2),
+        HandshakeStep {
+            deadline: Instant::now() + PAIRING_TIMEOUT,
+            transport: TransportKind::Wifi,
+            exchange_id: [0x11; 16],
+            kind: PAIR_CONTINUE,
+            number: 2,
+            repeated_request: &[],
+            repeated_response: &[],
+        },
+    );
+    cancel_thread.join().unwrap();
+    assert!(matches!(res2, Err(SecureHostError::Cancelled)));
+    assert!(
+        started2.elapsed() < Duration::from_millis(500),
+        "wait_for_handshake_step must cancel promptly, not wait out PAIRING_TIMEOUT"
+    );
 }
 
 #[test]
@@ -631,11 +843,198 @@ fn production_receiver_reports_corruption_order_and_outcomes() {
     std::fs::remove_dir(folder).unwrap();
 }
 
+/// A connection on an unconnected listener socket, as remembered IK builds it.
+fn unconnected_pair() -> (SecureConnection, Phone) {
+    let (mut connection, phone) = pair();
+    let unbound = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    enable_receive_interface(&unbound).unwrap();
+    phone.socket.connect(unbound.local_addr().unwrap()).unwrap();
+    connection.socket = unbound;
+    connection.connected = false;
+    connection.listener = Some(ListenerInterface {
+        local: Ipv4Addr::LOCALHOST,
+        netmask: Ipv4Addr::new(255, 0, 0, 0),
+        index: 1,
+        name: "loopback".to_owned(),
+    });
+    (connection, phone)
+}
+
+#[test]
+fn unconnected_listener_connection_commits_and_reuses_socket_without_allocating() {
+    let (mut connection, mut phone) = unconnected_pair();
+    let local_port = connection.socket.local_addr().unwrap().port();
+    let mut ordered = OrderedFrames::new();
+    ordered.require_fresh_session();
+    let mut sink = MeasuredSink::new(phone.epoch);
+    let mut metrics = HostMetrics::new(true, 8.333, PROTOCOL_VERSION);
+    let mut state = GameplayState::new(6);
+    let mut send_and_process = |sequence: u64, action: u8| {
+        let now_nanos = phone.now_nanos();
+        let sample = frame(action, now_nanos);
+        let mut payload = [0; MAX_DATAGRAM_SIZE];
+        let length = encode_test_record(now_nanos, &[sample], &mut payload);
+        let sealed = phone.seal(PHONE_TOUCH, SESSION, sequence, &payload[..length]);
+        let header = connection
+            .cipher
+            .open_in_place(Direction::PhoneToHost, &mut phone.bytes[..sealed])
+            .unwrap();
+        let record =
+            TouchRecord::parse(&header, &phone.bytes[RECORD_HEADER_SIZE..sealed - TAG_SIZE])
+                .unwrap();
+        process_touch_record(
+            &mut connection,
+            &mut ordered,
+            &mut sink,
+            &mut metrics,
+            &mut state,
+            &record,
+            Instant::now(),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+    };
+    send_and_process(0, ACTION_CANCEL);
+    let (_, allocations) = crate::allocation_check::count(|| {
+        for sequence in 1..64 {
+            send_and_process(sequence, if sequence % 2 == 1 { ACTION_DOWN } else { ACTION_UP });
+        }
+    });
+    assert_eq!(allocations, 0, "unconnected send_to must not allocate");
+    assert_eq!(ordered.acknowledged_sequence(), Some(63));
+    let mut acceptor = RememberedAcceptor {
+        transport: TransportKind::Wifi,
+        port: local_port,
+        bound: None,
+    };
+    acceptor.return_listener(connection);
+    assert!(acceptor.bound.is_some());
+    assert_eq!(
+        acceptor.bound.as_ref().unwrap().0.local_addr().unwrap().port(),
+        local_port
+    );
+    sink.cancel_all().unwrap();
+}
+
+#[test]
+fn returned_listener_keeps_its_true_validation_age() {
+    let (mut connection, _phone) = unconnected_pair();
+    let age = INTERFACE_REVALIDATE - Duration::from_millis(50);
+    connection.validation.age(age);
+    let mut acceptor = RememberedAcceptor {
+        transport: TransportKind::Wifi,
+        port: 0,
+        bound: None,
+    };
+    acceptor.return_listener(connection);
+    let validation = &acceptor.bound.as_ref().unwrap().2;
+    assert!(validation.elapsed() >= age);
+    thread::sleep(Duration::from_millis(60));
+    assert!(
+        validation.is_stale(),
+        "reuse must not postpone revalidation"
+    );
+}
+
+#[test]
+fn interface_monitor_only_waits_out_the_remaining_validation_age() {
+    let (mut connection, _phone) = unconnected_pair();
+    let interval = Duration::from_secs(30);
+    connection
+        .validation
+        .age(interval - Duration::from_millis(50));
+    let monitor = connection.monitor_interface(interval).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while connection.validation.elapsed() >= Duration::from_secs(10) {
+        assert!(
+            Instant::now() < deadline,
+            "the monitor restarted the full interval"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!monitor.changed());
+}
+
+#[test]
+fn oversized_datagrams_are_discarded_without_ending_gameplay() {
+    let (mut connection, phone) = unconnected_pair();
+    connection
+        .socket
+        .set_read_timeout(Some(Duration::from_secs(1)))
+        .unwrap();
+    let mut buffer = [0_u8; MAX_DATAGRAM_SIZE];
+    phone.socket.send(&[0x5A; 1_300]).unwrap();
+    assert!(matches!(
+        connection.receive_record_outcome(&mut buffer).unwrap(),
+        ReceiveOutcome::Consumed
+    ));
+    assert!(matches!(
+        connection.last_diagnostic_discard,
+        Some((DISCARD_MALFORMED, _))
+    ));
+
+    // The production loop, with junk from the phone's address and a stranger's.
+    let (connection, mut phone) = unconnected_pair();
+    let host = connection.socket.local_addr().unwrap();
+    let stranger = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let worker = start(connection, MeasuredSink::new(phone.epoch));
+    phone.touch(0, ACTION_CANCEL);
+    phone.ack(0).unwrap();
+    for (sequence, action) in [(1, ACTION_DOWN), (2, ACTION_UP)] {
+        stranger.send_to(&[0xA5; 1_300], host).unwrap();
+        phone.socket.send(&[0x5A; 1_300]).unwrap();
+        phone.touch(sequence, action);
+        phone.ack(sequence).unwrap();
+    }
+    phone.abort();
+    let (sink, _) = worker.join().unwrap();
+    assert_eq!(sink.sequences, [0, 1, 2]);
+}
+
+#[test]
+fn cached_handshake_reply_throttles_immediate_duplicate_and_answers_later_retry() {
+    let (mut connection, phone) = pair();
+    let request = b"ik-message-1-bytes".to_vec();
+    let response = b"ik-message-2-bytes".to_vec();
+    connection.cached_handshake = Some((request.clone(), response.clone()));
+    connection.last_cached_handshake_reply = Some(Instant::now());
+
+    // Immediate twin of IK message 1 (< 1 ms) is absorbed without flooding replies.
+    phone.socket.send(&request).unwrap();
+    let mut buffer = [0_u8; MAX_DATAGRAM_SIZE];
+    assert!(matches!(
+        connection.receive_record_outcome(&mut buffer).unwrap(),
+        ReceiveOutcome::Consumed
+    ));
+    phone.socket.set_nonblocking(true).unwrap();
+    assert!(phone.socket.recv(&mut buffer).is_err());
+
+    // A genuine retry after DUPLICATE_ACK_HOLDOFF gets redundant cached replies.
+    connection.last_cached_handshake_reply = Some(Instant::now() - DUPLICATE_ACK_HOLDOFF);
+    phone.socket.set_nonblocking(false).unwrap();
+    phone.socket.send(&request).unwrap();
+    assert!(matches!(
+        connection.receive_record_outcome(&mut buffer).unwrap(),
+        ReceiveOutcome::Consumed
+    ));
+    for _ in 0..REDUNDANT_COPIES {
+        let len = phone.socket.recv(&mut buffer).unwrap();
+        assert_eq!(&buffer[..len], response.as_slice());
+    }
+}
+
 #[test]
 #[ignore = "optimized production-loop timing; run explicitly without competing builds"]
 fn production_loopback_latency() {
+    let cases = [
+        ("healthy", None),
+        ("corrupt-first", None),
+        ("first-lost", None),
+        ("usb-both-lost", Some(ANDROID_REPAIR_INTERVAL)),
+        ("wifi-both-lost", Some(ANDROID_WIFI_REPAIR_INTERVAL)),
+    ];
     for diagnostics in [false, true] {
-        for fault in ["healthy", "corrupt-first", "first-lost", "both-lost"] {
+        for (fault, repair_interval) in cases {
             let (connection, mut phone) = pair();
             let worker =
                 start_with_metrics(connection, MeasuredSink::new(phone.epoch), diagnostics);
@@ -653,9 +1052,11 @@ fn production_loopback_latency() {
                 let payload_length = encode_test_record(event_nanos, &[sample], &mut payload);
                 let payload = &payload[..payload_length];
                 // The timer includes both first encryption and each independent retry encryption.
+                let mut last_immediate_selected = Instant::now();
                 for copy in 0..2 {
+                    last_immediate_selected = Instant::now();
                     let length = phone.seal(PHONE_TOUCH, SESSION, sequence, payload);
-                    if fault.ends_with("both-lost") || (fault == "first-lost" && copy == 0) {
+                    if repair_interval.is_some() || (fault == "first-lost" && copy == 0) {
                         continue;
                     }
                     if fault == "corrupt-first" && copy == 0 {
@@ -663,11 +1064,9 @@ fn production_loopback_latency() {
                     }
                     phone.socket.send(&phone.bytes[..length]).unwrap();
                 }
-                if fault.ends_with("both-lost") {
-                    // Real OS scheduling instead of a busy spin. Android's actual repair
-                    // selector is covered separately by SendQueueTest/device validation.
-                    let due =
-                        phone.epoch + Duration::from_nanos(event_nanos) + ANDROID_REPAIR_INTERVAL;
+                if let Some(interval) = repair_interval {
+                    // Schedule relative to the last immediate-copy selection, matching Android SendQueue.
+                    let due = last_immediate_selected + interval;
                     if let Some(wait) = due.checked_duration_since(Instant::now()) {
                         thread::sleep(wait);
                     }

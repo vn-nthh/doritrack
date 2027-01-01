@@ -10,9 +10,18 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::UdpSocket;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State};
+
+const HOST_STATUS_CHANGED_EVENT: &str = "host-status-changed";
+
+#[derive(Clone, Serialize)]
+struct HostStatusEvent {
+    kind: &'static str,
+    runtime_id: u64,
+}
 
 const DEFAULT_WARNING_BUDGET_MS: &str = "8.333";
 /// Beta re-press spacing: a fixed 2 ms between same-lane edges that would
@@ -69,6 +78,7 @@ impl HostPhase {
 }
 
 struct HostRuntime {
+    id: u64,
     child: Child,
     output: Arc<Mutex<HostOutput>>,
     readers: Vec<JoinHandle<()>>,
@@ -103,6 +113,8 @@ const NATIVE_HOST_EXECUTABLE: &str = "holodori-native-host";
 
 #[derive(Default)]
 struct HostState {
+    next_runtime_id: u64,
+    status_seq: AtomicU64,
     runtime: Option<HostRuntime>,
     phase: HostPhase,
     stopping: bool,
@@ -117,6 +129,8 @@ struct HostState {
 
 #[derive(Debug, Serialize)]
 struct HostStatus {
+    seq: u64,
+    runtime_id: Option<u64>,
     running: bool,
     stopping: bool,
     phase: String,
@@ -154,7 +168,9 @@ impl From<linux_network_manager::LinuxLocalOnlyStatus> for LocalOnlyTetherStatus
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 fn start_host(
+    app: AppHandle,
     state: State<'_, Mutex<HostState>>,
     keys: String,
     metrics: bool,
@@ -248,12 +264,16 @@ fn start_host(
         command.creation_flags(CREATE_NO_WINDOW);
     }
 
+    let runtime_id = state.next_runtime_id.wrapping_add(1);
     state.runtime = Some(spawn_runtime(
+        runtime_id,
+        app,
         command,
         RuntimeKind::Controller,
         local_only_tether,
         lane_keys,
     )?);
+    state.next_runtime_id = runtime_id;
     state.phase = HostPhase::Waiting;
     state.stopping = false;
     state.message.clear();
@@ -267,6 +287,7 @@ fn start_host(
 
 #[tauri::command]
 fn begin_pairing(
+    app: AppHandle,
     state: State<'_, Mutex<HostState>>,
     transport: String,
 ) -> Result<HostStatus, String> {
@@ -303,12 +324,16 @@ fn begin_pairing(
         use std::os::windows::process::CommandExt;
         command.creation_flags(CREATE_NO_WINDOW);
     }
+    let runtime_id = state.next_runtime_id.wrapping_add(1);
     state.runtime = Some(spawn_runtime(
+        runtime_id,
+        app,
         command,
         RuntimeKind::Pairing,
         false,
         Vec::new(),
     )?);
+    state.next_runtime_id = runtime_id;
     state.phase = HostPhase::Pairing;
     state.stopping = false;
     state.message.clear();
@@ -374,7 +399,27 @@ fn validate_transport(transport: &str) -> Result<&str, String> {
     }
 }
 
+fn read_lossy_lines(reader: impl std::io::Read, mut on_line: impl FnMut(&str)) {
+    let mut reader = BufReader::new(reader);
+    let mut bytes = Vec::new();
+    loop {
+        bytes.clear();
+        match reader.read_until(b'\n', &mut bytes) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {
+                while matches!(bytes.last(), Some(b'\n' | b'\r')) {
+                    bytes.pop();
+                }
+                let line = String::from_utf8_lossy(&bytes);
+                on_line(&line);
+            }
+        }
+    }
+}
+
 fn spawn_runtime(
+    runtime_id: u64,
+    app: AppHandle,
     mut command: Command,
     kind: RuntimeKind,
     local_only_tether: bool,
@@ -385,29 +430,64 @@ fn spawn_runtime(
         .map_err(|error| format!("Could not start the controller: {error}"))?;
     let output = Arc::new(Mutex::new(HostOutput::default()));
     let mut readers = Vec::new();
+    // Reader threads never lock `HostState` because `reap_child` joins them
+    // while holding that mutex; they notify the frontend to pull updated status.
     if let Some(stdout) = child.stdout.take() {
         let output = Arc::clone(&output);
+        let app = app.clone();
         readers.push(std::thread::spawn(move || {
-            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                if let Ok(mut latest) = output.lock() {
-                    parse_host_output_line(&line, &mut latest);
+            read_lossy_lines(stdout, |line| {
+                let changed = output
+                    .lock()
+                    .map(|mut latest| parse_host_output_line(line, &mut latest))
+                    .unwrap_or(false);
+                if changed {
+                    let _ = app.emit(
+                        HOST_STATUS_CHANGED_EVENT,
+                        HostStatusEvent {
+                            kind: "update",
+                            runtime_id,
+                        },
+                    );
                 }
-            }
+            });
+            let _ = app.emit(
+                HOST_STATUS_CHANGED_EVENT,
+                HostStatusEvent {
+                    kind: "eof",
+                    runtime_id,
+                },
+            );
         }));
     }
     if let Some(stderr) = child.stderr.take() {
         let output = Arc::clone(&output);
         readers.push(std::thread::spawn(move || {
-            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            read_lossy_lines(stderr, |line| {
                 if let Some(message) = line.strip_prefix("fatal: ") {
                     if let Ok(mut latest) = output.lock() {
                         latest.fatal_message = Some(message.to_owned());
                     }
+                    let _ = app.emit(
+                        HOST_STATUS_CHANGED_EVENT,
+                        HostStatusEvent {
+                            kind: "update",
+                            runtime_id,
+                        },
+                    );
                 }
-            }
+            });
+            let _ = app.emit(
+                HOST_STATUS_CHANGED_EVENT,
+                HostStatusEvent {
+                    kind: "eof",
+                    runtime_id,
+                },
+            );
         }));
     }
     Ok(HostRuntime {
+        id: runtime_id,
         child,
         output,
         readers,
@@ -417,10 +497,10 @@ fn spawn_runtime(
     })
 }
 
-fn parse_host_output_line(line: &str, output: &mut HostOutput) {
+fn parse_host_output_line(line: &str, output: &mut HostOutput) -> bool {
     if let Some(phase) = parse_status_token(line) {
         output.phase = Some(phase);
-        return;
+        return true;
     }
     if let Some(value) = line.strip_prefix("HPT_PAIR PATTERN ") {
         let pattern: Option<Vec<u8>> = value
@@ -433,15 +513,20 @@ fn parse_host_output_line(line: &str, output: &mut HostOutput) {
             .collect();
         if pattern.as_ref().is_some_and(|pattern| pattern.len() == 8) {
             output.pattern = pattern;
+            return true;
         }
     } else if line == "HPT_PAIR CONFIRMED" {
         output.can_approve = Some(true);
+        return true;
     } else if line == "HPT_PAIR COMPLETE" {
         output.pair_complete = true;
         output.can_approve = Some(false);
+        return true;
     } else if let Some(summary) = line.strip_prefix("HPT_QUALITY ") {
         output.quality = Some(summary.chars().take(1_024).collect());
+        return true;
     }
+    false
 }
 
 #[tauri::command]
@@ -665,6 +750,8 @@ fn open_report_folder(state: State<'_, Mutex<HostState>>) -> Result<(), String> 
 
 fn status(state: &HostState) -> HostStatus {
     HostStatus {
+        seq: state.status_seq.fetch_add(1, Ordering::Relaxed) + 1,
+        runtime_id: state.runtime.as_ref().map(|runtime| runtime.id),
         running: state.runtime.is_some(),
         stopping: state.stopping,
         phase: state.phase.as_str().to_owned(),

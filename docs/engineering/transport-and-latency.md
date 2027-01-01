@@ -30,7 +30,7 @@ Standard networking approaches fail both ways:
 
 - **Live design budget: 8.333 ms** (one 120 Hz frame) for healthy delivery,
   corrupt-first-copy recovery, one-copy-loss recovery, and **both-immediate-copy
-  loss recovery** via the 2 ms repair timer.
+  loss recovery** via the 2 ms (USB) / 3.5 ms (Wi-Fi) repair timer.
 - **No intentional batching, debounce, polling bridge, or wait to fill a
   packet.** Sending is always event-driven.
 - **Zero heap allocations, formatting, sorting, logging, or file I/O on the live
@@ -86,7 +86,7 @@ all 256 slots aborts the session cleanly rather than losing input history.
 - **Two immediate copies for new touch input:** Every new gameplay frame gets an
   immediate first copy and an immediate separately encrypted redundant twin
   (`IMMEDIATE_COPIES = 2`). A single lost or corrupted datagram never waits for
-  the 2 ms repair timer.
+  the repair timer (2 ms USB / 3.5 ms Wi-Fi).
 - **First copies preempt older owed twins:** When multiple frames sit in the
   queue, `SendQueue.nextBatch()` scans ahead for `sendCount == 0` frames before
   falling back to `sendCount == 1` twins — so fresh finger landings never queue
@@ -96,21 +96,31 @@ all 256 slots aborts the session cleanly rather than losing input history.
   state** (all first copies, all twins, or all due repairs) up to `16` frames or
   `1,104` payload bytes (`1,200 - 48 header - 16 tag - 32 prefix`) behind one
   AEAD header and tag. `TrackpadView` queues all historical + current samples of
-  one `MotionEvent` before a single `queueLock.notifyAll()`, so a multi-sample
-  slide callback travels in a single encrypted datagram with **zero artificial
-  delay**.
-- **Single-copy 8 ms hold heartbeats:** While at least one finger is held and
-  the unacknowledged queue is empty, Android enqueues a full-state
-  `ACTION_HEARTBEAT` every `8 ms` (`ACTIVE_HEARTBEAT_NANOS`) with
-  `singleCopy = true`. Because a heartbeat merely restates already-held contacts
-  far inside the host's `32 ms` watchdog, sending one copy (and repairing at
-  `2 ms` only if lost) cuts steady-state hold traffic in half. Idle sessions
-  send no synthetic touch frames.
-- **Fair 2 ms repair alternation:** Any frame still unacknowledged and not marked
-  `held` becomes repair-eligible `2 ms` (`REPAIR_NANOS`) after its last send.
+  one `MotionEvent` before a single writer notification. History that exceeds
+  the record limits continues in the next datagram without an artificial wait.
+- **Single-copy 12 ms hold heartbeats with 5 ms repair:** Each fresh full
+  snapshot starts a `12 ms` interval (`HoldHeartbeat.INTERVAL_NANOS`) when the
+  writer selects its first copy, preventing phantom heartbeats between 120 Hz
+  (`8.33 ms`) or 90 Hz (`11.11 ms`) slide callbacks. Twins and repairs leave the
+  deadline unchanged. When the interval expires with a finger still held and the
+  queue empty, Android sends one `ACTION_HEARTBEAT` and starts the next
+  interval. Because healthy USB/Wi-Fi RTTs (`2.3–4.3 ms`) exceed `2 ms`,
+  single-copy heartbeats repair at `5 ms` (`HEARTBEAT_REPAIR_NANOS`), still
+  inside the `8.333 ms` frame budget and 6× below the `32 ms` host watchdog
+  while avoiding spurious heartbeat repairs. Frequent movement already sustains
+  the hold. A session-start `CANCEL` alone leaves reconstruction due
+  immediately.
+- **Fair transport-aware gameplay repair alternation with ordered hole
+  packing:** Any gameplay frame still unacknowledged and not marked `held`
+  becomes repair-eligible `2 ms` (`REPAIR_NANOS`) after its last send on USB or
+  `3.5 ms` (`WIFI_REPAIR_NANOS`) on Wi-Fi (single-copy heartbeats use `5 ms`).
+  Selection and the writer's sleep calculation pick the earliest true deadline
+  among eligible frames, breaking ties by sequence order, then expand backward
+  first and forward across consecutive already-due unheld frames (up to `16`
+  frames / `1,104` bytes) so an overdue multi-frame backlog repairs in sequence
+  order in a single datagram instead of many small reverse-ordered datagrams.
   Overdue repairs alternate with new first-copy bursts (`!lastWasRepair`) so a
-  dense slide cannot starve an old missing sequence. The writer thread blocks on
-  exact deadline waits (`nanosUntilSend`) instead of polling every millisecond.
+  dense slide cannot starve an old missing sequence.
 
 ### 3. Reordering, Selective ACKs, and Twin Suppression
 
@@ -124,7 +134,7 @@ sequenceDiagram
     H->>H: Buffer seq 51 behind gap (expected = 50)
     H->>A: HPA6 ACK (cumulative = 49, selective bit 0 = 1 -> holds seq 51)
     A->>A: Mark seq 51 held (stop repairing seq 51)
-    Note over A: 2 ms elapses after seq 50's last send
+    Note over A: 2 ms (USB) / 3.5 ms (Wi-Fi) elapses, or SACK triggers fast repair
     A->>H: HPT6 Repair (seq 50 ONLY, pkt #115)
     H->>H: Commit seq 50, then drain & commit buffered seq 51
     H->>A: HPA6 ACK (cumulative = 51, selective = 0)
@@ -134,20 +144,29 @@ sequenceDiagram
 - **Fixed 256-slot reorder ring (`OrderedFrames`):** Buffers out-of-order
   sequences ahead of `expected` without allocating. Duplicates (`seq < expected`
   or already buffered) are never applied twice.
-- **64-bit selective ACK bitmap:** Every `HOST_ACK` carries a `u64` bitmap where
-  bit `i` reports that the host already holds `cumulative + 2 + i` behind the
-  missing `cumulative + 1` frame. Android marks those frames `held` in
-  `SendQueue`, skips them during repair, and retires them only when the
-  cumulative ACK advances past them. (Selective ACKs never satisfy the 64 ms
-  progress watchdog.)
-- **One ACK per record + `< 1 ms` twin suppression:** Unlike v4/v5 (which sent
-  two redundant ACKs per frame), v6 sends **one** `HOST_ACK` per received
-  record after processing all its frames. If a record changes neither
-  `cumulative` nor `selective_ack` and arrives less than `1 ms`
-  (`DUPLICATE_ACK_HOLDOFF`) after that identical ACK was sent, the host treats
-  it as the immediate redundant twin and suppresses the duplicate ACK. A genuine
-  `>= 2 ms` repair is always acknowledged — so a lost ACK costs at most one 2 ms
-  repair and **never** delays input that was already committed.
+- **64-bit selective ACK bitmap + SACK-accelerated hole repair:** Every
+  `HOST_ACK` carries a `u64` bitmap where bit `i` reports that the host already
+  holds `cumulative + 2 + i` behind the missing `cumulative + 1` frame. Android
+  marks those frames `held` in `SendQueue`, skips them during repair, and
+  retires them only when the cumulative ACK advances past them. When a frame
+  newly transitions to `held`, any earlier unheld hole whose last send strictly
+  preceded the held frame's first send becomes eligible for one immediate
+  single-shot fast repair (`fastRepairDue`), waking the writer immediately to
+  close lost-heartbeat or lost-touch holes on SACK arrival without waiting out
+  the 2 ms / 3.5 ms / 5 ms timer (duplicate SACKs never re-trigger it, and
+  selective ACKs never satisfy the 64 ms progress watchdog).
+- **One ACK per record + `< 1 ms` (USB) / `< 2 ms` (Wi-Fi) twin suppression:**
+  Unlike v4/v5 (which sent two redundant ACKs per frame), v6 sends **one**
+  `HOST_ACK` per received record after processing all its frames. If a record
+  changes neither `cumulative` nor `selective_ack`, arrives within
+  `DUPLICATE_ACK_HOLDOFF` (`1 ms` on USB) or `WIFI_DUPLICATE_ACK_HOLDOFF`
+  (`2 ms` on Wi-Fi) after that identical ACK was sent, **and** its authenticated
+  sender-attempt timestamp is also within that holdoff, the host treats it as
+  the immediate redundant twin and suppresses the duplicate ACK. A genuine
+  repair (`2 ms` on USB, `3.5 ms` on Wi-Fi) advances the sender-attempt
+  timestamp by at least the repair interval and is always acknowledged even
+  under asymmetric forward-path jitter — so a lost ACK costs at most one repair
+  and **never** delays input that was already committed.
 
 ### 4. Liveness Watchdogs and Clean Failure Boundaries
 
@@ -157,8 +176,9 @@ progress**.
 
 | Timer | Owner | Trigger condition | Action |
 |---|---|---|---|
-| **2 ms** | Android (`SendQueue`) | Frame unacked & not `held` for 2 ms since last send | Send fresh encrypted repair (alternating fairly with new bursts) |
-| **8 ms** | Android (`SecureTransport`) | Active held contact(s) & empty queue for 8 ms | Enqueue single-copy full-state `ACTION_HEARTBEAT` |
+| **2 ms (USB) / 3.5 ms (Wi-Fi)** | Android (`SendQueue`) | Gameplay frame unacked & not `held` since last send, or sooner when a SACK exposes an earlier hole | Send fresh encrypted repair (alternating fairly with new bursts) |
+| **5 ms** | Android (`SendQueue`) | Single-copy heartbeat unacked & not `held` for 5 ms since last send, or sooner when a SACK exposes the hole | Send fresh encrypted repair |
+| **12 ms** | Android (`SecureTransport`) | Held contacts, empty queue, 12 ms since last fresh snapshot selection | Enqueue single-copy full-state `ACTION_HEARTBEAT` |
 | **32 ms** | Host (`secure_host`) | `sink.has_active_input()` & no ordered frame committed for 32 ms | Release all OS input (`cancel_with_deadline` 8 ms), send best-effort `HOST_AUTH_ABORT`, tear down session |
 | **64 ms** | Android (`SecureTransport`) | Active path & (no cumulative ACK advance for 64 ms **OR** oldest pending frame age >= 64 ms) | Drop entire queued gameplay session, send best-effort `PHONE_AUTH_ABORT`, reconnect cleanly |
 | **500 ms** | Android & Host | Idle session after seq-0 `CANCEL` commits | Phone sends 2 `PHONE_PING` copies; host replies with 2 `HOST_PONG` copies; both revalidate interface binding every 500 ms |
@@ -178,19 +198,49 @@ stateDiagram-v2
     LivePlay --> Stopped: User Stop (2x best-effort AUTH_ABORT)
 ```
 
-- **Zero artificial recovery sleep + immediate abort notice:** On Stop or host
-  gameplay failure, the host sends two best-effort `HOST_AUTH_ABORT` datagrams
-  so the phone disconnects immediately rather than waiting 64 ms (active) or 2 s
-  (idle). Live reconnection starts with a **4 ms** backoff (`4 -> 8 -> 16 -> 32
-  -> 64 ms`), never a fixed 100 ms sleep.
-- **Unicast-first IK reconnect with exponential retry:** Wi-Fi broadcast frames
-  transmit at the slowest basic rate, get no MAC-layer retries, and can be
-  buffered until a DTIM beacon. Within a `Start` session, Android caches the
-  last host IP on the selected subnet and sends `IK_MESSAGE_1` by unicast first
-  (falling back to directed broadcast), retrying at `4 -> 8 -> 16 -> 32 -> 64 ->
-  100 ms`. Because IK encrypts the phone's identity and carries the host's
-  16-byte `SessionParameters` in IK message 2, gameplay starts in **1 RTT** with
-  no separate `HELLO` phase.
+- **Zero artificial recovery sleep + immediate abort notice + in-transport
+  recovery:** On Stop or host gameplay failure, the host sends two best-effort
+  `HOST_AUTH_ABORT` datagrams so the phone disconnects immediately rather than
+  waiting 64 ms (active) or 2 s (idle). On transient session boundaries,
+  Android's `SecureTransport` recovers directly inside `controlLoop` instead of
+  posting a 4 ms UI-thread reconnect and tearing down/respawning its threads: it
+  revalidates the selected network, opens a fresh ephemeral UDP socket while
+  transferring the held `WifiLock` without a release/reacquire gap, and starts a
+  fresh Noise IK handshake immediately (falling back to exponential `4 -> 64 ms`
+  backoff only if reconnection fails).
+- **Precomputed fast-X25519 IK + direct BLAKE2s + standby socket + active-recovery
+  retry cap + fast-path host listener reuse:** After establishing a live
+  session, Android's background daemon thread pre-opens one standby bound
+  `DatagramChannel`, runs a one-time ART JIT warmup (`FastNoiseIk.warmUpOnce()`)
+  so even the first reconnect executes compiled ARM64 code instead of the ART
+  interpreter, and precomputes one fresh `IK_MESSAGE_1` using `FastNoiseIk`
+  (`FastX25519` zero-allocation Ref10 64-bit arithmetic, register-local
+  `FastChaChaPoly`, and direct `Blake2sMessageDigest` instantiation avoiding
+  Android's ~2–3.6 ms JCA `NoSuchAlgorithmException` fallback in
+  `Noise.createHash("BLAKE2s")`). During transient recovery,
+  `reopenForRecovery()` swaps straight to the pre-bound standby channel (using
+  `NetworkInterface.getByName()` on Android 10–14 USB when a full enumeration
+  succeeded within 500 ms, while `watchdogLoop` keeps running full 500 ms
+  revalidation), cutting total Android recovery setup + DH + channel-split work
+  from ~12–18 ms to ~2.5 ms. Within a `Start` session, Android sends the first
+  reconnect attempt by unicast only to the cached host IP on the selected
+  subnet, retrying at `4 -> 8 -> 16 -> 32 ms` during the first 500 ms of
+  active-session recovery (avoiding a 100 ms silent gap after 140–200 ms Wi-Fi
+  radio blackouts) before relaxing to `64 -> 100 ms` discovery pace. On the
+  host side, `RememberedAcceptor` keeps the confined unconnected UDP listener
+  on port `42825` open across clean timeouts and peer aborts and verifies a
+  returning peer in ~0.1 ms (instead of ~4.1 ms `GetAdaptersAddresses`):
+  `GetBestInterfaceEx` must match the listener's interface, and a connected
+  ephemeral UDP socket must report the listener's address, so a new DHCP address
+  on the same adapter is caught before IK message 2. This shortcut applies only
+  within 500 ms of the last successful full validation. That time stays with the
+  listener across sessions, so reusing the socket never postpones full adapter
+  revalidation. The host also moves connection status prints off the
+  `IK2 -> serve_gameplay` path and throttles verbatim `IK_CONTINUE` resends with
+  the `1 ms` duplicate holdoff.
+  Because IK encrypts the phone's identity and carries the host's 16-byte
+  `SessionParameters` in IK message 2, gameplay starts in **1 RTT** with no
+  separate `HELLO` phase.
 - **Mandatory sequence-0 `CANCEL` + snapshot reconstruction:** Every new
   gameplay session generates a fresh random nonzero `session_id` and starts with
   sequence `0` = empty `ACTION_CANCEL` (`FRAME_FLAG_SESSION_START`). The host
@@ -214,10 +264,26 @@ stateDiagram-v2
 - **Android 10+ Wi-Fi low-latency lock:** Wi-Fi bindings acquire
   `WIFI_MODE_FULL_LOW_LATENCY` for Pair and Start (including idle rests) and
   release it on close or binding replacement. USB never acquires it.
+- **Android input and thread scheduling:** During locked gameplay,
+  `MainActivity.dispatchTouchEvent()` routes `MotionEvent` callbacks directly to
+  `TrackpadView.dispatchLockedTouch()` using cached layout window offsets
+  (bypassing `DecorView`/`ViewGroup` traversal and touch-target allocation).
+  `MainActivity` (on play start/resume/focus), the transport writer, and the
+  control reader request `THREAD_PRIORITY_URGENT_AUDIO` (`-19`, falling back to
+  `-16` then `-8`), the watchdog uses `-8`, and `DiagnosticWorker` runs at
+  `THREAD_PRIORITY_LOWEST` (`19`) with a wakeable `100 ms` drain interval and
+  per-binding cached `getTrafficClass()`. Touch producers wake the writer with
+  `LockSupport.unpark()` outside `queueLock` so the waking writer does not
+  immediately contend on the lock, and connected gameplay sockets use
+  `DatagramChannel` with direct `ByteBuffer` I/O (~34% faster sends than
+  `DatagramSocket`/`DatagramPacket`). On Windows hosts, MMCSS `"Pro Audio"` is
+  elevated to `AVRT_PRIORITY_CRITICAL`.
 - **DSCP EF (`0xB8`, Expedited Forwarding / voice queue):** Requested best-effort
   on Android v6 sockets (`setTrafficClass(0xB8)`) and Linux v6 host sockets
-  (`IP_TOS = 0xB8`). Windows skips `IP_TOS` because Windows ignores user-space
-  DSCP bits without an administrative QoS policy.
+  (`IP_TOS = 0xB8`). Windows skips both `IP_TOS` (ignored without an admin QoS
+  policy) and `qWave` `QOSTrafficTypeVoice` flows (interleaved hardware A/B
+  testing showed downlink WMM `AC_VO` marking via `qWave` caused 200+ ms Wi-Fi
+  downlink blackouts on consumer AP / Android power-save links).
 - **Windows `SIO_UDP_CONNRESET` disabled:** Listener sockets disable WinSock's
   ICMP port-unreachable reset so a transient stray ICMP packet cannot kill an
   active session.
@@ -230,9 +296,14 @@ stateDiagram-v2
   physical latency still depends on phone touch scan rate, Android OEM
   scheduling, USB RNDIS or Wi-Fi airtime, router/AP WMM behavior, Windows/Linux
   scheduling, and the game engine.
-- **Single-copy heartbeats rely on the 2 ms repair margin.** Losing a single
-  heartbeat costs 2 ms until repair (still far below the 32 ms host watchdog),
-  trading minor extra repair risk on holds for substantially less Wi-Fi airtime.
+- **Single-copy heartbeats and transport-aware Wi-Fi repair trade-offs:**
+  Losing a single heartbeat costs at most 5 ms until repair, or less when a
+  selective ACK exposes the hole first (still far below the 32 ms host
+  watchdog). On Wi-Fi, repairing gameplay frames at 3.5 ms (while keeping
+  immediate Copy 2 at 0 ms and SACK fast repair) cuts total Wi-Fi packet volume
+  by ~46% because healthy 3.0–3.5 ms ACKs return before a spurious Repair #1
+  fires, at the cost of +1.5 ms if both immediate copies are simultaneously
+  lost without a later frame triggering SACK recovery. USB remains at 2 ms.
 - **No dynamic congestion control.** Doritrack relies on small fixed-rate local
   traffic, selective ACKs, and hard 32 ms / 64 ms failure cutoffs rather than
   slowing down rates — because slow rhythm-game input is useless.

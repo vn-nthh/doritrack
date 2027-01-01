@@ -4,10 +4,24 @@ import org.junit.Test;
 import static org.junit.Assert.*;
 
 public final class DiagnosticRecorderTest {
+    @Test public void currentCallbackAndFirstSelectionExcludeHistoryHeartbeatsAndRetries() {
+        DiagnosticRecorder recorder = new DiagnosticRecorder();
+        for (int flags : new int[]{1, 3, 4, 8}) {
+            recorder.queue.offer(20, 100, 7, flags, 20, 60, flags, 1, 64, 0, 0, 0);
+            recorder.writer.offer(21, 300, 7, flags, 200, 100, 3, 0, 300, 0, 190, 1);
+            recorder.queue.offer(23, 400, 7, flags, 100, 20, 60, flags, 130, 3, 1, flags);
+        }
+        recorder.drain();
+        assertEquals(1, recorder.statistics[8][0]);
+        assertEquals(40, recorder.statistics[8][2]);
+        assertEquals(1, recorder.statistics[9][0]);
+        assertEquals(30, recorder.statistics[9][2]);
+    }
+
     @Test public void saturatedPublicationDoesNotOverwriteUnreadEvidence() {
         DiagnosticRecorder.Ring ring = new DiagnosticRecorder.Ring();
         for (int i = 0; i < DiagnosticRecorder.CAPACITY + 3; i++) ring.offer(20, i, 7, i, i, i, i, i, i, i, i, i);
-        assertEquals(3, ring.dropped);
+        assertEquals(3, ring.dropped());
         long[] row = new long[12];
         for (int i = 0; i < DiagnosticRecorder.CAPACITY; i++) {
             assertTrue(ring.poll(row));
@@ -21,7 +35,7 @@ public final class DiagnosticRecorderTest {
         DiagnosticRecorder.Ring ring = new DiagnosticRecorder.Ring();
         Thread producer = new Thread(() -> {
             for (long i = 0; i < 100_000; i++) {
-                while (ring.write - ring.read == DiagnosticRecorder.CAPACITY) Thread.yield();
+                while (ring.writeCursor() - ring.readCursor() == DiagnosticRecorder.CAPACITY) Thread.yield();
                 ring.offer(i, i, i, i, i, i, i, i, i, i, i, i);
             }
         });
@@ -106,5 +120,23 @@ public final class DiagnosticRecorderTest {
         recorder.analyze(row);
         assertEquals(3, recorder.incidents);
         assertEquals(0, recorder.omittedIncidents);
+    }
+
+    @Test public void singleCopyHeartbeatOrdinalTwoCountsAsRepairWhileTwoCopyDoesNot() {
+        DiagnosticRecorder recorder = new DiagnosticRecorder();
+        // Single-copy heartbeat: ordinal 1 is first send, ordinal 2 is its first repair.
+        long[] hbFirst = {DiagnosticRecorder.ATTEMPT, 100, 7, 10, 90, 80, 1, 0, 100, 0, 85,
+                4 | DiagnosticRecorder.ATTEMPT_FLAG_SINGLE_COPY};
+        long[] hbRepair = {DiagnosticRecorder.ATTEMPT, 5_100_000, 7, 10, 5_090_000, 80, 2, 0, 5_100_000, 0, 5_085_000,
+                4 | DiagnosticRecorder.ATTEMPT_FLAG_SINGLE_COPY};
+        // Two-copy gameplay/reconstruction frame: ordinal 2 is its redundant copy, not a repair.
+        long[] twoCopyTwin = {DiagnosticRecorder.ATTEMPT, 200, 7, 11, 190, 180, 2, 0, 200, 0, 185, 1};
+        recorder.analyze(hbFirst);
+        assertEquals(0, recorder.counts[0]);
+        recorder.analyze(twoCopyTwin);
+        assertEquals(0, recorder.counts[0]);
+        recorder.analyze(hbRepair);
+        assertEquals(1, recorder.counts[0]);
+        assertEquals(1, recorder.incidents);
     }
 }

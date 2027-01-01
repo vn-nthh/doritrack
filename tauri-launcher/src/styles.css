@@ -469,14 +469,14 @@ button.link:hover:not(:disabled) { background: transparent; color: var(--muted);
 
 .link-art[data-state="searching"] .cable-line { opacity: 0.7; }
 .link-art[data-state="searching"] .phone .glass { fill-opacity: 0.16; }
-.link-art[data-state="searching"] .pulse-out,
-.transport-card:hover .link-art[data-state="idle"] .pulse-out {
+.link-art[data-transport="usb"][data-state="searching"] .pulse-out,
+.transport-card:hover .link-art[data-transport="usb"][data-state="idle"] .pulse-out {
   opacity: 1;
   animation: travel 1.4s linear infinite;
 }
 
-.link-art[data-state="searching"] .wave-phone,
-.transport-card:hover .link-art[data-state="idle"] .wave-phone {
+.link-art[data-transport="wifi"][data-state="searching"] .wave-phone,
+.transport-card:hover .link-art[data-transport="wifi"][data-state="idle"] .wave-phone {
   animation: ripple 1.6s ease-in-out infinite;
   animation-delay: calc(var(--i) * 220ms);
 }
@@ -486,14 +486,16 @@ button.link:hover:not(:disabled) { background: transparent; color: var(--muted);
 .link-art[data-state="connected"] .cable-line,
 .link-art[data-state="connected"] .plug { opacity: 1; }
 .link-art[data-state="connected"] .glass { fill-opacity: 0.22; }
-.link-art[data-state="connected"] .pulse-out { opacity: 1; animation: travel 1.8s linear infinite; }
-.link-art[data-state="connected"] .pulse-back { opacity: 1; animation: travel 1.8s linear infinite 900ms; }
+.link-art[data-transport="usb"][data-state="connected"] .pulse-out { opacity: 1; animation: travel 1.8s linear infinite; }
+.link-art[data-transport="usb"][data-state="connected"] .pulse-back { opacity: 1; animation: travel 1.8s linear infinite 900ms; }
 
-.link-art[data-state="connected"] .wave {
+.link-art[data-transport="wifi"][data-state="connected"] .wave {
   opacity: 1;
   animation: breathe 2.4s ease-in-out infinite;
   animation-delay: calc(var(--i) * 150ms);
 }
+
+.app.animations-paused .link-art * { animation-play-state: paused !important; }
 
 @keyframes travel { to { stroke-dashoffset: 0; } }
 @keyframes ripple { 0%, 100% { opacity: 0.15; } 45% { opacity: 1; } }

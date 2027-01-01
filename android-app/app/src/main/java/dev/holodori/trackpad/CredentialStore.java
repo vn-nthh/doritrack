@@ -309,6 +309,10 @@ final class CredentialStore {
             return pairedHostPublicKey != null;
         }
 
+        Identity copy() {
+            return new Identity(privateKey, publicKey, pairedHostPublicKey);
+        }
+
         void destroy() {
             Arrays.fill(privateKey, (byte) 0);
             Arrays.fill(publicKey, (byte) 0);

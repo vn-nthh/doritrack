@@ -4,7 +4,6 @@ import android.content.Context;
 import android.net.ConnectivityManager;
 import android.net.LinkProperties;
 import android.net.Network;
-import android.os.Process;
 import android.util.Log;
 
 import java.io.IOException;
@@ -21,12 +20,13 @@ import java.nio.ByteOrder;
 import java.security.SecureRandom;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Enumeration;
 import java.util.HashSet;
-import java.util.Iterator;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.LockSupport;
 import java.util.zip.CRC32;
 
 /**
@@ -52,7 +52,6 @@ final class UdpTransport implements TouchTransport {
     // stationary. Idle sessions do not need synthetic touch frames; discovery
     // acknowledgements keep the host liveness check alive without creating a
     // 125 Hz allocation and network workload for the whole session.
-    private static final long ACTIVE_HEARTBEAT_NANOS = 8_000_000L;
     // Every frame is sent twice immediately. If both copies disappear, the
     // first timed replay still starts early enough to fit inside one 120 Hz
     // frame on a healthy USB-tethered path.
@@ -89,27 +88,34 @@ final class UdpTransport implements TouchTransport {
 
     private final Object queueLock = new Object();
     private final Object lifecycleLock = new Object();
-    private final ArrayDeque<PendingPacket> unacknowledged = new ArrayDeque<>();
+    private PendingPacket[] unacknowledged = new PendingPacket[MAX_HOST_WINDOW];
+    private int unackedHead;
+    private int unackedSize;
     private final ArrayDeque<PendingPacket> packetPool = new ArrayDeque<>();
     private final ConnectivityManager connectivityManager;
     private final TouchTransport.Listener listener;
     private final SecureRandom random = new SecureRandom();
     private final CRC32 writerCrc = new CRC32();
     // The control loop is single-threaded, so this state can be reused for
-    // discovery and ACK validation instead of allocating per datagram.
+    // ACK validation instead of allocating per datagram.
     private final CRC32 controlCrc = new CRC32();
     private final byte[] controlBuffer = new byte[2_048];
     private final ByteBuffer controlPacket =
             ByteBuffer.wrap(controlBuffer).order(ByteOrder.LITTLE_ENDIAN);
-    private final byte[] discoveryBuffer = new byte[DISCOVERY_SIZE];
-    private final ByteBuffer discoveryPacket =
-            ByteBuffer.wrap(discoveryBuffer).order(ByteOrder.LITTLE_ENDIAN);
-    private final Set<String> androidNetworkInterfaces = new HashSet<>();
-    private final Set<InetAddress> discoveryDestinations = new HashSet<>();
     private final ArrayList<DiscoveryPolicy.Ipv4Subnet> discoverySubnets =
             new ArrayList<>();
-    private final DatagramPacket discoveryDatagram =
-            new DatagramPacket(discoveryBuffer, discoveryBuffer.length);
+
+    // Owned exclusively by one discovery thread so overlapping generations
+    // across fast reconnects cannot race on mutable discovery scratch state.
+    private static final class DiscoveryScratch {
+        final byte[] buffer = new byte[DISCOVERY_SIZE];
+        final ByteBuffer packet = ByteBuffer.wrap(buffer).order(ByteOrder.LITTLE_ENDIAN);
+        final Set<String> androidNetworkInterfaces = new HashSet<>();
+        final Set<InetAddress> destinations = new HashSet<>();
+        final ArrayList<DiscoveryPolicy.Ipv4Subnet> stagedSubnets = new ArrayList<>();
+        final CRC32 crc = new CRC32();
+        final DatagramPacket datagram = new DatagramPacket(buffer, buffer.length);
+    }
     // Retain the latest complete contact snapshot so a restarted host can
     // reconstruct a stationary hold from the next heartbeat.
     private final int[] retainedPointerIds = new int[TouchSample.MAX_CONTACTS];
@@ -129,7 +135,7 @@ final class UdpTransport implements TouchTransport {
     private long discoveryNonce;
     private long nextSequence;
     private long highestAcknowledged = -1;
-    private long lastHeartbeatNanos;
+    private final HoldHeartbeat heartbeat = new HoldHeartbeat();
     private long lastHostSendNanos;
     private long lastControlReceiveNanos;
     private long lastAcknowledgementProgressNanos;
@@ -139,7 +145,8 @@ final class UdpTransport implements TouchTransport {
 
     private DatagramSocket socket;
     private Thread controlThread;
-    private Thread writerThread;
+    private Thread discoveryThread;
+    private volatile Thread writerThread;
     private Thread watchdogThread;
 
     UdpTransport(Context context, TouchTransport.Listener listener) {
@@ -178,8 +185,13 @@ final class UdpTransport implements TouchTransport {
             int sessionGeneration = ++generation;
             controlThread = new Thread(
                     () -> controlLoop(sessionGeneration, nextSocket),
-                    "UDP4 discovery and acknowledgements"
+                    "UDP4 acknowledgements"
             );
+            discoveryThread = new Thread(
+                    () -> discoveryLoop(sessionGeneration, nextSocket),
+                    "UDP4 discovery"
+            );
+            discoveryThread.setDaemon(true);
             writerThread = new Thread(
                     () -> writerLoop(sessionGeneration, nextSocket, writerReady),
                     "UDP4 touch writer"
@@ -189,6 +201,7 @@ final class UdpTransport implements TouchTransport {
                     "UDP4 liveness watchdog"
             );
             controlThread.start();
+            discoveryThread.start();
             writerThread.start();
             watchdogThread.start();
         }
@@ -253,6 +266,7 @@ final class UdpTransport implements TouchTransport {
                     pointerIds,
                     x,
                     y,
+                    0,
                     pressure,
                     touchMajor,
                     touching
@@ -261,6 +275,7 @@ final class UdpTransport implements TouchTransport {
             // do not queue stale transitions. A still-held finger is then
             // reconstructed by the first heartbeat of the fresh session.
             if (!running) return;
+            long nowNanos = System.nanoTime();
             enqueueFrameLocked(
                     action,
                     actionPointerId,
@@ -268,18 +283,77 @@ final class UdpTransport implements TouchTransport {
                     false,
                     eventNanos,
                     callbackNanos,
+                    nowNanos,
                     historical,
                     contactCount,
                     pointerIds,
                     x,
                     y,
+                    0,
                     pressure,
                     touchMajor,
                     touching
             );
-            updateActivePathStateLocked(wasActiveDataPath, System.nanoTime());
-            queueLock.notifyAll();
+            updateActivePathStateLocked(wasActiveDataPath, nowNanos);
         }
+        if (!moreFollow) wakeWriter();
+    }
+
+    @Override
+    public void offerMoveBatch(
+            int sampleCount,
+            long[] eventNanos,
+            long callbackNanos,
+            int contactCount,
+            int[] pointerIds,
+            float[] x,
+            float[] y,
+            float[] pressure,
+            float[] touchMajor
+    ) {
+        if (sampleCount <= 0) return;
+        if (contactCount < 0 || contactCount > TouchSample.MAX_CONTACTS) {
+            throw new IllegalArgumentException("Unsupported contact count: " + contactCount);
+        }
+        int lastOffset = (sampleCount - 1) * contactCount;
+        synchronized (queueLock) {
+            boolean wasActiveDataPath = hasActiveDataPathLocked();
+            activeContactCount = contactCount;
+            retainContactsLocked(
+                    contactCount,
+                    pointerIds,
+                    x,
+                    y,
+                    lastOffset,
+                    pressure,
+                    touchMajor,
+                    null
+            );
+            if (!running) return;
+            long nowNanos = System.nanoTime();
+            for (int sample = 0; sample < sampleCount; sample++) {
+                enqueueFrameLocked(
+                        TouchSample.ACTION_MOVE,
+                        0,
+                        true,
+                        false,
+                        eventNanos[sample],
+                        callbackNanos,
+                        nowNanos,
+                        sample < sampleCount - 1,
+                        contactCount,
+                        pointerIds,
+                        x,
+                        y,
+                        sample * contactCount,
+                        pressure,
+                        touchMajor,
+                        null
+                );
+            }
+            updateActivePathStateLocked(wasActiveDataPath, nowNanos);
+        }
+        wakeWriter();
     }
 
     private void enqueueFrameLocked(
@@ -289,11 +363,13 @@ final class UdpTransport implements TouchTransport {
             boolean sessionStart,
             long eventNanos,
             long callbackNanos,
+            long queuedNanos,
             boolean historical,
             int contactCount,
             int[] pointerIds,
             float[] x,
             float[] y,
+            int offset,
             float[] pressure,
             float[] touchMajor,
             boolean[] touching
@@ -302,7 +378,7 @@ final class UdpTransport implements TouchTransport {
         int length = TouchSample.FRAME_HEADER_SIZE
                 + contactCount * TouchSample.CONTACT_SIZE
                 + TouchSample.CRC_SIZE;
-        PendingPacket pending = obtainPacketLocked(sessionId, sequence, length);
+        PendingPacket pending = obtainPacketLocked(sessionId, sequence, length, queuedNanos);
         ByteBuffer packet = pending.packet;
         packet.put((byte) 'H');
         packet.put((byte) 'P');
@@ -327,34 +403,48 @@ final class UdpTransport implements TouchTransport {
         packet.put((byte) frameFlags);
 
         for (int index = 0; index < contactCount; index++) {
-            float localX = x[index];
-            float localY = y[index];
+            int slot = offset + index;
+            float localX = x[slot];
+            float localY = y[slot];
             boolean inside = localX >= 0f && localX <= 1f
                     && localY >= 0f && localY <= 1f;
             int contactFlags = inside ? TouchSample.CONTACT_FLAG_INSIDE : 0;
-            if (touching[index]) contactFlags |= TouchSample.CONTACT_FLAG_TIP;
+            if (touching == null || touching[index]) contactFlags |= TouchSample.CONTACT_FLAG_TIP;
             packet.put((byte) (pointerIds[index] & 0xFF));
             packet.put((byte) contactFlags);
             packet.putShort((short) clampFixed(localX));
             packet.putShort((short) clampFixed(localY));
-            packet.putShort((short) normalizeUnsigned(pressure[index]));
-            packet.putShort((short) normalizeUnsigned(touchMajor[index]));
+            packet.putShort((short) normalizeUnsigned(pressure[slot]));
+            packet.putShort((short) normalizeUnsigned(touchMajor[slot]));
         }
         packet.putInt(0);
-        unacknowledged.addLast(pending);
+        addUnackedLocked(pending);
+    }
+
+    private void discoveryLoop(int sessionGeneration, DatagramSocket sessionSocket) {
+        DiscoveryScratch scratch = new DiscoveryScratch();
+        long intervalMillis = TimeUnit.NANOSECONDS.toMillis(DISCOVERY_INTERVAL_NANOS);
+        while (isSessionActive(sessionGeneration)) {
+            try {
+                sendDiscovery(sessionGeneration, sessionSocket, scratch);
+                Thread.sleep(intervalMillis);
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+                return;
+            } catch (IOException error) {
+                if (isSessionActive(sessionGeneration)) {
+                    failSession(sessionGeneration, "UDP discovery send failed", error);
+                }
+                return;
+            }
+        }
     }
 
     private void controlLoop(int sessionGeneration, DatagramSocket sessionSocket) {
+        ThreadPriority.raiseHotPath();
         DatagramPacket incoming = new DatagramPacket(controlBuffer, controlBuffer.length);
-        long nextDiscoveryNanos = 0;
         try {
             while (isSessionActive(sessionGeneration)) {
-                long nowNanos = System.nanoTime();
-                if (nowNanos >= nextDiscoveryNanos) {
-                    sendDiscovery(sessionSocket);
-                    nextDiscoveryNanos = nowNanos + DISCOVERY_INTERVAL_NANOS;
-                }
-
                 incoming.setLength(controlBuffer.length);
                 try {
                     sessionSocket.receive(incoming);
@@ -373,6 +463,7 @@ final class UdpTransport implements TouchTransport {
                     )) {
                         InetSocketAddress source =
                                 (InetSocketAddress) incoming.getSocketAddress();
+                        boolean wakeWriter = false;
                         synchronized (queueLock) {
                             if (!isSessionActive(sessionGeneration)) {
                                 continue;
@@ -394,12 +485,13 @@ final class UdpTransport implements TouchTransport {
                                 // traffic. During active input they must not mask
                                 // a stalled data/ACK path.
                                 if (activeContactCount == 0
-                                        && unacknowledged.isEmpty()) {
+                                        && unackedSize == 0) {
                                     lastControlReceiveNanos = System.nanoTime();
                                 }
-                                queueLock.notifyAll();
+                                wakeWriter = true;
                             }
                         }
+                        if (wakeWriter) wakeWriter();
                     }
                     // Discovery traffic can arrive continuously, so do not
                     // rely only on the socket timeout path to detect a stale
@@ -419,8 +511,19 @@ final class UdpTransport implements TouchTransport {
         }
     }
 
-    private void sendDiscovery(DatagramSocket sessionSocket) throws IOException {
-        ByteBuffer packet = discoveryPacket;
+    private void sendDiscovery(
+            int sessionGeneration,
+            DatagramSocket sessionSocket,
+            DiscoveryScratch scratch
+    ) throws IOException {
+        long nonce;
+        long activeSessionId;
+        synchronized (queueLock) {
+            if (!isSessionActive(sessionGeneration)) return;
+            nonce = discoveryNonce;
+            activeSessionId = sessionId;
+        }
+        ByteBuffer packet = scratch.packet;
         packet.clear();
         packet.put((byte) 'H');
         packet.put((byte) 'P');
@@ -429,17 +532,18 @@ final class UdpTransport implements TouchTransport {
         packet.put((byte) DISCOVERY_VERSION);
         packet.put((byte) DISCOVERY_HELLO);
         packet.putShort((short) 0);
-        packet.putLong(discoveryNonce);
-        packet.putLong(sessionId);
+        packet.putLong(nonce);
+        packet.putLong(activeSessionId);
         packet.putShort((short) DISCOVERY_PORT);
         packet.putShort((short) 0);
-        controlCrc.reset();
-        controlCrc.update(discoveryBuffer, 0, DISCOVERY_SIZE - 4);
-        packet.putInt((int) controlCrc.getValue());
+        scratch.crc.reset();
+        scratch.crc.update(scratch.buffer, 0, DISCOVERY_SIZE - 4);
+        packet.putInt((int) scratch.crc.getValue());
 
-        boolean linkPropertiesSnapshotComplete = refreshAndroidNetworkInterfaces();
-        discoveryDestinations.clear();
-        discoverySubnets.clear();
+        boolean linkPropertiesSnapshotComplete =
+                refreshAndroidNetworkInterfaces(scratch.androidNetworkInterfaces);
+        scratch.destinations.clear();
+        scratch.stagedSubnets.clear();
         int bestCandidatePriority = 0;
         Enumeration<NetworkInterface> interfaces = NetworkInterface.getNetworkInterfaces();
         while (interfaces != null && interfaces.hasMoreElements()) {
@@ -452,7 +556,7 @@ final class UdpTransport implements TouchTransport {
                 candidatePriority = DiscoveryPolicy.candidatePriority(
                         network.getName(),
                         network.getDisplayName(),
-                        androidNetworkInterfaces,
+                        scratch.androidNetworkInterfaces,
                         linkPropertiesSnapshotComplete
                 );
                 if (candidatePriority == 0) {
@@ -477,29 +581,34 @@ final class UdpTransport implements TouchTransport {
                         continue;
                     }
                     if (candidatePriority > bestCandidatePriority) {
-                        discoveryDestinations.clear();
-                        discoverySubnets.clear();
+                        scratch.destinations.clear();
+                        scratch.stagedSubnets.clear();
                         bestCandidatePriority = candidatePriority;
                     }
-                    discoveryDestinations.add(broadcastAddress);
-                    if (!discoverySubnets.contains(subnet)) {
-                        discoverySubnets.add(subnet);
+                    scratch.destinations.add(broadcastAddress);
+                    if (!scratch.stagedSubnets.contains(subnet)) {
+                        scratch.stagedSubnets.add(subnet);
                     }
                 }
             }
         }
-        for (InetAddress destination : discoveryDestinations) {
-            discoveryDatagram.setAddress(destination);
-            discoveryDatagram.setPort(DISCOVERY_PORT);
-            discoveryDatagram.setLength(discoveryBuffer.length);
+        synchronized (queueLock) {
+            if (!isSessionActive(sessionGeneration)) return;
+            discoverySubnets.clear();
+            discoverySubnets.addAll(scratch.stagedSubnets);
+        }
+        for (InetAddress destination : scratch.destinations) {
+            scratch.datagram.setAddress(destination);
+            scratch.datagram.setPort(DISCOVERY_PORT);
+            scratch.datagram.setLength(scratch.buffer.length);
             // Losing one discovery datagram must not add the old 500 ms
             // discovery interval to startup or reconnect.
-            sessionSocket.send(discoveryDatagram);
-            sessionSocket.send(discoveryDatagram);
+            sessionSocket.send(scratch.datagram);
+            sessionSocket.send(scratch.datagram);
         }
     }
 
-    private boolean refreshAndroidNetworkInterfaces() {
+    private boolean refreshAndroidNetworkInterfaces(Set<String> androidNetworkInterfaces) {
         androidNetworkInterfaces.clear();
         if (connectivityManager == null) {
             return false;
@@ -516,7 +625,7 @@ final class UdpTransport implements TouchTransport {
                     complete = false;
                     continue;
                 }
-                collectAndroidNetworkInterfaces(properties);
+                collectAndroidNetworkInterfaces(properties, androidNetworkInterfaces);
             }
         } catch (RuntimeException ignored) {
             androidNetworkInterfaces.clear();
@@ -525,7 +634,10 @@ final class UdpTransport implements TouchTransport {
         return complete;
     }
 
-    private void collectAndroidNetworkInterfaces(LinkProperties properties) {
+    private void collectAndroidNetworkInterfaces(
+            LinkProperties properties,
+            Set<String> androidNetworkInterfaces
+    ) {
         String interfaceName = DiscoveryPolicy.normalizeInterfaceName(
                 properties.getInterfaceName()
         );
@@ -588,8 +700,8 @@ final class UdpTransport implements TouchTransport {
             if (acknowledgeLocked(acknowledgedSequence)) {
                 lastAcknowledgementProgressNanos = receiveNanos;
             }
-            queueLock.notifyAll();
         }
+        wakeWriter();
 
         if (becameReady) {
             listener.onHostLaneCountChanged(lanesToReport);
@@ -603,10 +715,10 @@ final class UdpTransport implements TouchTransport {
             return false;
         }
         highestAcknowledged = acknowledgedSequence;
-        while (!unacknowledged.isEmpty()) {
-            PendingPacket first = unacknowledged.peekFirst();
+        while (unackedSize > 0) {
+            PendingPacket first = unackedAtLocked(0);
             if (first.sessionId != sessionId || first.sequence > acknowledgedSequence) break;
-            recyclePacketLocked(unacknowledged.removeFirst());
+            recyclePacketLocked(removeFirstUnackedLocked());
         }
         if (!hasActiveDataPathLocked()) activePathStartedNanos = 0;
         return true;
@@ -617,15 +729,18 @@ final class UdpTransport implements TouchTransport {
             DatagramSocket sessionSocket,
             CountDownLatch writerReady
     ) {
-        Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY);
+        ThreadPriority.raiseHotPath();
         writerReady.countDown();
         byte[] sendBuffer = new byte[TouchSample.MAX_FRAME_SIZE];
         DatagramPacket outgoing = new DatagramPacket(new byte[0], 0);
         try {
             while (isSessionActive(sessionGeneration)) {
                 InetSocketAddress destination;
-                int sendLength;
+                int sendLength = 0;
+                long delayNanos = 0;
+                boolean shouldPark = false;
                 synchronized (queueLock) {
+                    if (!isSessionActive(sessionGeneration)) break;
                     long nowNanos = System.nanoTime();
                     maybeEnqueueHeartbeatLocked(nowNanos);
                     destination = hostAddress;
@@ -633,52 +748,76 @@ final class UdpTransport implements TouchTransport {
                             ? null
                             : nextPacketToWriteLocked(nowNanos);
                     if (pending == null) {
-                        queueLock.wait(1);
-                        continue;
+                        delayNanos = writerDelayNanosLocked(nowNanos, destination != null);
+                        shouldPark = true;
+                    } else {
+                        if (pending.sendCount == 0) heartbeat.onFirstSend(nowNanos, pending.sequence);
+                        pending.sendCount++;
+                        pending.lastSentNanos = nowNanos;
+                        preparePacketForWriteLocked(pending, nowNanos);
+                        sendLength = pending.length;
+                        System.arraycopy(pending.bytes, 0, sendBuffer, 0, sendLength);
                     }
-                    pending.sendCount++;
-                    pending.lastSentNanos = nowNanos;
-                    preparePacketForWriteLocked(pending, nowNanos);
-                    sendLength = pending.length;
-                    System.arraycopy(pending.bytes, 0, sendBuffer, 0, sendLength);
+                }
+                if (shouldPark) {
+                    if (delayNanos == Long.MAX_VALUE) LockSupport.park(this);
+                    else if (delayNanos > 0) LockSupport.parkNanos(this, delayNanos);
+                    if (Thread.interrupted() && !isSessionActive(sessionGeneration)) break;
+                    continue;
                 }
                 outgoing.setData(sendBuffer, 0, sendLength);
                 outgoing.setSocketAddress(destination);
                 sessionSocket.send(outgoing);
             }
-        } catch (InterruptedException ignored) {
-            Thread.currentThread().interrupt();
         } catch (IOException error) {
             failSession(sessionGeneration, "UDP touch datagram write failed", error);
         }
     }
 
+    private void wakeWriter() {
+        Thread writer = writerThread;
+        if (writer != null) LockSupport.unpark(writer);
+    }
+
     private PendingPacket nextPacketToWriteLocked(long nowNanos) {
-        if (unacknowledged.isEmpty()) return null;
-        int allowed = hostReady ? hostWindow : 1;
-        int index = 0;
-        Iterator<PendingPacket> iterator = unacknowledged.iterator();
+        if (unackedSize == 0) return null;
+        int allowed = Math.min(unackedSize, hostReady ? hostWindow : 1);
 
         // A burst of new MotionEvent history must not postpone repair of an
         // ordering hole beyond the frame budget. Once a packet's redundant
         // pair is 2 ms old, repair it before serving newer packets.
-        while (iterator.hasNext() && index < allowed) {
-            PendingPacket packet = iterator.next();
+        for (int index = 0; index < allowed; index++) {
+            PendingPacket packet = unackedAtLocked(index);
             if (packet.sendCount >= INITIAL_SEND_COPIES
                     && nowNanos - packet.lastSentNanos >= RETRANSMIT_NANOS) {
                 return packet;
             }
-            index++;
         }
 
-        index = 0;
-        iterator = unacknowledged.iterator();
-        while (iterator.hasNext() && index < allowed) {
-            PendingPacket packet = iterator.next();
+        for (int index = 0; index < allowed; index++) {
+            PendingPacket packet = unackedAtLocked(index);
             if (packet.sendCount < INITIAL_SEND_COPIES) return packet;
-            index++;
         }
         return null;
+    }
+
+    private long writerDelayNanosLocked(long nowNanos, boolean hasDestination) {
+        if (!hasDestination) return Long.MAX_VALUE;
+        if (unackedSize == 0) {
+            return hostReady && activeContactCount > 0
+                    ? heartbeat.remainingNanos(nowNanos)
+                    : Long.MAX_VALUE;
+        }
+        int allowed = Math.min(unackedSize, hostReady ? hostWindow : 1);
+        long delay = Long.MAX_VALUE;
+        for (int index = 0; index < allowed; index++) {
+            PendingPacket packet = unackedAtLocked(index);
+            if (packet.sendCount < INITIAL_SEND_COPIES) return 0L;
+            long remaining = RETRANSMIT_NANOS - (nowNanos - packet.lastSentNanos);
+            if (remaining <= 0L) return 0L;
+            if (remaining < delay) delay = remaining;
+        }
+        return delay;
     }
 
     private void preparePacketForWriteLocked(PendingPacket pending, long sendNanos) {
@@ -693,9 +832,8 @@ final class UdpTransport implements TouchTransport {
     }
 
     private void maybeEnqueueHeartbeatLocked(long nowNanos) {
-        if (!hostReady || activeContactCount == 0 || !unacknowledged.isEmpty()
-                || nowNanos - lastHeartbeatNanos < ACTIVE_HEARTBEAT_NANOS) return;
-        lastHeartbeatNanos = nowNanos;
+        if (!hostReady || activeContactCount == 0 || unackedSize > 0
+                || heartbeat.remainingNanos(nowNanos) > 0) return;
         enqueueFrameLocked(
                 TouchSample.ACTION_HEARTBEAT,
                 0,
@@ -703,11 +841,13 @@ final class UdpTransport implements TouchTransport {
                 false,
                 nowNanos,
                 nowNanos,
+                nowNanos,
                 false,
                 retainedContactCount,
                 retainedPointerIds,
                 retainedX,
                 retainedY,
+                0,
                 retainedPressure,
                 retainedTouchMajor,
                 retainedTouching
@@ -736,7 +876,7 @@ final class UdpTransport implements TouchTransport {
                     && nowNanos - activePathStartedNanos >= ACTIVE_HOST_TIMEOUT_NANOS;
             backlogExpired = gameplayBacklogExpiredLocked(nowNanos);
             if (hostTimedOut || discoveryTimedOut || backlogExpired) {
-                staleFrames = unacknowledged.size();
+                staleFrames = unackedSize;
                 timedOut = true;
             }
         }
@@ -755,6 +895,7 @@ final class UdpTransport implements TouchTransport {
     }
 
     private void watchdogLoop(int sessionGeneration) {
+        ThreadPriority.raiseWatchdog();
         while (isSessionActive(sessionGeneration)) {
             synchronized (queueLock) {
                 try {
@@ -772,12 +913,12 @@ final class UdpTransport implements TouchTransport {
         // Sequence zero is the session-start CANCEL. It may already have been
         // acknowledged, so queue size alone cannot distinguish a lone pending
         // UP/CANCEL from setup traffic.
-        PendingPacket newest = unacknowledged.peekLast();
-        return newest != null && newest.sequence > 0;
+        return unackedSize > 0 && unackedAtLocked(unackedSize - 1).sequence > 0;
     }
 
     private boolean gameplayBacklogExpiredLocked(long nowNanos) {
-        for (PendingPacket packet : unacknowledged) {
+        for (int index = 0; index < unackedSize; index++) {
+            PendingPacket packet = unackedAtLocked(index);
             if (packet.sequence > 0) {
                 return gameplayBacklogExpired(packet.queuedNanos, nowNanos);
             }
@@ -828,11 +969,13 @@ final class UdpTransport implements TouchTransport {
                 true,
                 nowNanos,
                 nowNanos,
+                nowNanos,
                 false,
                 0,
                 null,
                 null,
                 null,
+                0,
                 null,
                 null,
                 null
@@ -858,7 +1001,6 @@ final class UdpTransport implements TouchTransport {
     }
 
     private void resetSessionState() {
-        lastHeartbeatNanos = 0;
         lastHostSendNanos = 0;
         lastControlReceiveNanos = 0;
         lastAcknowledgementProgressNanos = 0;
@@ -889,6 +1031,7 @@ final class UdpTransport implements TouchTransport {
             int[] pointerIds,
             float[] x,
             float[] y,
+            int offset,
             float[] pressure,
             float[] touchMajor,
             boolean[] touching
@@ -896,17 +1039,20 @@ final class UdpTransport implements TouchTransport {
         retainedContactCount = contactCount;
         if (contactCount == 0) return;
         System.arraycopy(pointerIds, 0, retainedPointerIds, 0, contactCount);
-        System.arraycopy(x, 0, retainedX, 0, contactCount);
-        System.arraycopy(y, 0, retainedY, 0, contactCount);
-        System.arraycopy(pressure, 0, retainedPressure, 0, contactCount);
-        System.arraycopy(touchMajor, 0, retainedTouchMajor, 0, contactCount);
-        System.arraycopy(touching, 0, retainedTouching, 0, contactCount);
+        System.arraycopy(x, offset, retainedX, 0, contactCount);
+        System.arraycopy(y, offset, retainedY, 0, contactCount);
+        System.arraycopy(pressure, offset, retainedPressure, 0, contactCount);
+        System.arraycopy(touchMajor, offset, retainedTouchMajor, 0, contactCount);
+        if (touching == null) Arrays.fill(retainedTouching, 0, contactCount, true);
+        else System.arraycopy(touching, 0, retainedTouching, 0, contactCount);
     }
 
-    private PendingPacket obtainPacketLocked(long packetSessionId, long sequence, int length) {
+    private PendingPacket obtainPacketLocked(
+            long packetSessionId, long sequence, int length, long queuedNanos
+    ) {
         PendingPacket packet = packetPool.pollFirst();
         if (packet == null) packet = new PendingPacket();
-        packet.reset(packetSessionId, sequence, length, System.nanoTime());
+        packet.reset(packetSessionId, sequence, length, queuedNanos);
         return packet;
     }
 
@@ -914,10 +1060,36 @@ final class UdpTransport implements TouchTransport {
         if (packetPool.size() < PACKET_POOL_CAPACITY) packetPool.addLast(packet);
     }
 
-    private void clearUnacknowledgedLocked() {
-        while (!unacknowledged.isEmpty()) {
-            recyclePacketLocked(unacknowledged.removeFirst());
+    private PendingPacket unackedAtLocked(int offset) {
+        return unacknowledged[(unackedHead + offset) & (unacknowledged.length - 1)];
+    }
+
+    private void addUnackedLocked(PendingPacket packet) {
+        if (unackedSize == unacknowledged.length) {
+            PendingPacket[] grown = new PendingPacket[unacknowledged.length * 2];
+            int firstPart = unacknowledged.length - unackedHead;
+            System.arraycopy(unacknowledged, unackedHead, grown, 0, firstPart);
+            System.arraycopy(unacknowledged, 0, grown, firstPart, unackedHead);
+            unacknowledged = grown;
+            unackedHead = 0;
         }
+        unacknowledged[(unackedHead + unackedSize) & (unacknowledged.length - 1)] = packet;
+        unackedSize++;
+    }
+
+    private PendingPacket removeFirstUnackedLocked() {
+        PendingPacket first = unacknowledged[unackedHead];
+        unacknowledged[unackedHead] = null;
+        unackedHead = (unackedHead + 1) & (unacknowledged.length - 1);
+        unackedSize--;
+        return first;
+    }
+
+    private void clearUnacknowledgedLocked() {
+        while (unackedSize > 0) {
+            recyclePacketLocked(removeFirstUnackedLocked());
+        }
+        unackedHead = 0;
     }
 
     @Override
@@ -932,6 +1104,7 @@ final class UdpTransport implements TouchTransport {
     private boolean closeInternal(int expectedGeneration, boolean requireGenerationMatch) {
         Thread previousWriter;
         Thread previousControl;
+        Thread previousDiscovery;
         Thread previousWatchdog;
         DatagramSocket previousSocket;
         synchronized (lifecycleLock) {
@@ -943,10 +1116,12 @@ final class UdpTransport implements TouchTransport {
             generation++;
             previousWriter = writerThread;
             previousControl = controlThread;
+            previousDiscovery = discoveryThread;
             previousWatchdog = watchdogThread;
             previousSocket = socket;
             writerThread = null;
             controlThread = null;
+            discoveryThread = null;
             watchdogThread = null;
             socket = null;
             if (previousSocket != null) previousSocket.close();
@@ -958,7 +1133,11 @@ final class UdpTransport implements TouchTransport {
             }
         }
         if (previousWriter != null && previousWriter != Thread.currentThread()) previousWriter.interrupt();
+        if (previousWriter != null) LockSupport.unpark(previousWriter);
         if (previousControl != null && previousControl != Thread.currentThread()) previousControl.interrupt();
+        if (previousDiscovery != null && previousDiscovery != Thread.currentThread()) {
+            previousDiscovery.interrupt();
+        }
         if (previousWatchdog != null && previousWatchdog != Thread.currentThread()) {
             previousWatchdog.interrupt();
         }

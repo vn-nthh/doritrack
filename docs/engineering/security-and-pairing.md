@@ -38,8 +38,10 @@ keystrokes creates immediate security hazards, especially over Wi-Fi/LAN:
   without timing precision, and without relying on color alone.
 - **Fast reconnects:** Once paired, ordinary sessions must authenticate in one
   round trip without repeating the pairing ceremony — across both USB and Wi-Fi.
-- **Maintained cryptography only:** No home-grown Diffie-Hellman, AEAD, or
-  handshake state machines (`snow` on Rust, `noise-java` on Android).
+- **Verified standard cryptography only:** No custom cipher or handshake
+  constructions — `snow` on Rust, `noise-java` for `Noise_XX` pairing on
+  Android, and the frozen-vector-verified Ref10 X25519 / RFC 8439
+  ChaCha20-Poly1305 / `Noise_IK` implementation on Android's gameplay hot path.
 
 ## How We Solve It
 

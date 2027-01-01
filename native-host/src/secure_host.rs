@@ -6,13 +6,13 @@ use std::ffi::CString;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 #[cfg(target_os = "linux")]
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, RawFd};
 #[cfg(windows)]
 use std::os::windows::io::AsRawSocket;
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use std::thread;
 use std::time::{Duration, Instant};
@@ -20,20 +20,30 @@ use std::time::{Duration, Instant};
 use if_addrs::{IfAddr, get_if_addrs};
 use snow::{Builder, HandshakeState, params::NoiseParams};
 #[cfg(windows)]
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_FAILED, WAIT_OBJECT_0};
+#[cfg(windows)]
+use windows_sys::Win32::NetworkManagement::IpHelper::GetBestInterfaceEx;
+#[cfg(windows)]
 use windows_sys::Win32::Networking::WinSock::{
-    IP_ADD_IFLIST, IP_IFLIST, IP_UNICAST_IF, IPPROTO_IP, SOCKET, SOCKET_ERROR, WSAGetLastError,
+    AF_INET, FD_READ, FIONBIO, IP_ADD_IFLIST, IP_IFLIST, IP_UNICAST_IF, IPPROTO_IP, SOCKADDR,
+    SOCKADDR_IN, SOCKET, SOCKET_ERROR, WSACloseEvent, WSACreateEvent, WSAEMSGSIZE, WSAEVENT,
+    WSAEnumNetworkEvents, WSAEventSelect, WSAGetLastError, WSANETWORKEVENTS, ioctlsocket,
     setsockopt,
+};
+#[cfg(windows)]
+use windows_sys::Win32::System::Threading::{
+    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CancelWaitableTimer, CreateWaitableTimerExW, INFINITE,
+    SetWaitableTimer, TIMER_ALL_ACCESS, WaitForMultipleObjects,
 };
 use zeroize::Zeroizing;
 
 use crate::credentials;
-use crate::input::{
-    InputSink, cancel_with_deadline, commit_ready, deferred_read_timeout, receive_ordered,
-    service_deferred,
-};
+#[cfg(not(any(windows, target_os = "linux")))]
+use crate::input::deferred_read_timeout;
+use crate::input::{InputSink, cancel_with_deadline, receive_and_commit_ordered, service_deferred};
 use crate::metrics::HostMetrics;
 use crate::network::{enable_receive_interface, receive_datagram};
-use crate::protocol::OrderedFrames;
+use crate::protocol::{OrderedFrames, TouchFrame};
 use crate::secure::{
     Direction, HOST_ACK, HOST_AUTH_ABORT, HOST_PAIR_COMPLETE, HOST_PONG, HOST_QUALITY_PROBE,
     HOST_SAS_COMMITMENT, HOST_SAS_REVEAL, IK_CONTINUE, IK_MESSAGE_1, MAX_DATAGRAM_SIZE, NO_ACK,
@@ -49,6 +59,7 @@ use crate::tether::{TetherBinding, current_tether_binding, tether_ipv4_interface
 const XX_NAME: &str = "Noise_XX_25519_ChaChaPoly_BLAKE2s";
 const IK_NAME: &str = "Noise_IK_25519_ChaChaPoly_BLAKE2s";
 const DISCOVERY_SLICE: Duration = Duration::from_millis(250);
+const PAIR_WAIT_SLICE: Duration = Duration::from_millis(50);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const PAIRING_TIMEOUT: Duration = Duration::from_secs(60);
 const APPLICATION_RETRY: Duration = Duration::from_millis(100);
@@ -97,16 +108,23 @@ pub fn pair(
 ) -> Result<(), SecureHostError> {
     let deadline = Instant::now() + PAIRING_TIMEOUT;
     let mut credentials = credentials::load_or_create()?;
-    let (socket, listener) = bind_socket(transport, port)?;
+    let (socket, listener, validation) = bind_socket(transport, port)?;
+    socket.set_read_timeout(Some(PAIR_WAIT_SLICE))?;
     report(PairEvent::Waiting);
     let Discovered {
         raw: probe_bytes,
         envelope: probe,
         peer,
         binding,
-    } = wait_for_envelope(&socket, deadline, transport, &listener, |envelope| {
-        envelope.kind == PAIR_PROBE && envelope.step == 0 && envelope.payload.is_empty()
-    })?;
+    } = wait_for_envelope(
+        &socket,
+        deadline,
+        transport,
+        &listener,
+        &validation,
+        Some(commands),
+        |envelope| envelope.kind == PAIR_PROBE && envelope.step == 0 && envelope.payload.is_empty(),
+    )?;
     let exchange_id = probe.exchange_id;
     let prologue = prologue(transport, exchange_id);
     let mut handshake = build_handshake(XX_NAME, true, credentials.private_key(), None, &prologue)?;
@@ -125,6 +143,7 @@ pub fn pair(
         &socket,
         peer,
         &binding,
+        Some(commands),
         HandshakeStep {
             deadline: deadline.min(Instant::now() + HANDSHAKE_TIMEOUT),
             transport,
@@ -165,6 +184,7 @@ pub fn pair(
         socket,
         peer,
         binding,
+        validation,
         cipher,
         Some((cached_request, cached_response)),
     );
@@ -337,6 +357,13 @@ const SESSION_START_TIMEOUT: Duration = Duration::from_secs(5);
 /// nothing and arrives sooner than this after the identical ACK is the
 /// immediate redundant twin, which cannot have observed that ACK's loss.
 const DUPLICATE_ACK_HOLDOFF: Duration = Duration::from_millis(1);
+/// Immediate redundant copies on Wi-Fi can experience ~0.5-1.5 ms of air-time
+/// jitter between Copy 1 and Copy 2, while Android's Wi-Fi Repair #1 waits
+/// 3.5 ms (and legacy v0.6 clients wait 2 ms). Holding off identical no-progress
+/// ACKs for 2 ms on Wi-Fi suppresses jittered Copy-2 duplicate ACKs while
+/// leaving 1.5 ms of jitter margin so every genuine 3.5 ms repair (and every
+/// 2 ms legacy repair) still triggers an immediate repeat ACK if ACK #1 was lost.
+const WIFI_DUPLICATE_ACK_HOLDOFF: Duration = Duration::from_millis(2);
 
 /// The parameters a host with `lane_count` lanes announces for a session.
 pub fn session_parameters(lane_count: u8) -> SessionParameters {
@@ -372,16 +399,49 @@ struct SentAck {
     cumulative: Option<u64>,
     selective: u64,
     at: Instant,
+    record_send_nanos: u64,
 }
 
 impl SentAck {
-    /// Whether `next` is this ACK's immediate twin: same content, sent too
-    /// soon after it for the phone to have repaired anything.
-    fn makes_redundant(&self, next: &SentAck) -> bool {
+    /// Whether `next` is redundant with this ACK: same content, arrived within
+    /// the active transport's duplicate-ACK holdoff, and its authenticated
+    /// sender-attempt timestamp is also within that holdoff (so asymmetric
+    /// forward-path jitter can never make a genuine 2 ms / 3.5 ms repair look
+    /// like an immediate twin).
+    fn makes_redundant(&self, next: &SentAck, holdoff: Duration) -> bool {
+        let holdoff_nanos = holdoff.as_nanos().min(u64::MAX as u128) as u64;
         self.cumulative == next.cumulative
             && self.selective == next.selective
-            && next.at.saturating_duration_since(self.at) < DUPLICATE_ACK_HOLDOFF
+            && next.at.saturating_duration_since(self.at) < holdoff
+            && next.record_send_nanos.abs_diff(self.record_send_nanos) < holdoff_nanos
     }
+}
+
+fn check_active_watchdog(
+    active_input: bool,
+    control: &GameplayState,
+    ordered: &OrderedFrames,
+    metrics: &mut HostMetrics,
+    now: Instant,
+) -> Result<(), SecureHostError> {
+    if active_input
+        && now.saturating_duration_since(control.last_committed_frame)
+            >= ACTIVE_INPUT_SILENCE_TIMEOUT
+    {
+        metrics.note(
+            crate::diagnostics::STALL,
+            ordered.session_id().unwrap_or(0),
+            ordered.expected_sequence(),
+            2,
+            32_000_000,
+        );
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "authenticated input made no committed progress for 32 ms",
+        )
+        .into());
+    }
+    Ok(())
 }
 
 pub fn serve_gameplay(
@@ -429,112 +489,137 @@ fn serve_gameplay_inner(
     let interface_monitor = connection.monitor_interface(INTERFACE_REVALIDATE)?;
     let session_start_deadline = Instant::now() + SESSION_START_TIMEOUT;
     let mut receive_buffer = [0_u8; MAX_DATAGRAM_SIZE];
-    let mut read_timeout = READ_TIMEOUT;
-    connection.set_read_timeout(read_timeout)?;
-    while !stopping.load(Ordering::Relaxed) {
-        if interface_monitor.changed() {
-            metrics.note(
-                crate::diagnostics::STALL,
-                ordered.session_id().unwrap_or(0),
-                ordered.expected_sequence(),
-                1,
-                0,
-            );
-            return Err(io::Error::new(
-                io::ErrorKind::NetworkUnreachable,
-                "selected network interface changed",
-            )
-            .into());
-        }
-        let established = ordered.session_id().is_some();
-        if !established && Instant::now() >= session_start_deadline {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "authenticated session-start CANCEL did not arrive",
-            )
-            .into());
-        }
-        if sink.has_active_input()
-            && control.last_committed_frame.elapsed() >= ACTIVE_INPUT_SILENCE_TIMEOUT
-        {
-            metrics.note(
-                crate::diagnostics::STALL,
-                ordered.session_id().unwrap_or(0),
-                ordered.expected_sequence(),
-                2,
-                32_000_000,
-            );
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "authenticated input made no committed progress for 32 ms",
-            )
-            .into());
-        }
-        if established
-            && !sink.has_active_input()
-            && control.last_idle_activity.elapsed() >= IDLE_PEER_SILENCE_TIMEOUT
-        {
-            return Err(
-                io::Error::new(io::ErrorKind::TimedOut, "authenticated idle peer expired").into(),
-            );
-        }
-        service_deferred(sink, stopping)?;
-        let wanted = deferred_read_timeout(sink, READ_TIMEOUT);
-        if wanted != read_timeout {
-            connection.set_read_timeout(wanted)?;
-            read_timeout = wanted;
-        }
-        let received = connection.receive_record_into(&mut receive_buffer);
-        if let Some((reason, arrival)) = connection.last_diagnostic_discard.take() {
-            let at = metrics.clock_nanos(arrival);
-            metrics.record(crate::diagnostics::Event::new(
-                crate::diagnostics::INGRESS,
-                at,
-                0,
-                0,
-                &[reason],
-            ));
-        }
-        let Some((header, arrival)) = received? else {
-            continue;
-        };
-        match header.message_type {
-            PHONE_AUTH_ABORT => {
-                connection.peer_aborted = true;
+    let mut frame_scratch = TouchFrame::default();
+    let mut waiter = ReadWaiter::new(&connection.socket)?;
+    connection.nonblocking = waiter.is_nonblocking();
+    let result = (|| -> Result<(), SecureHostError> {
+        while !stopping.load(Ordering::Relaxed) {
+            if interface_monitor.changed() {
+                metrics.note(
+                    crate::diagnostics::STALL,
+                    ordered.session_id().unwrap_or(0),
+                    ordered.expected_sequence(),
+                    1,
+                    0,
+                );
                 return Err(io::Error::new(
-                    io::ErrorKind::ConnectionAborted,
-                    "phone ended the authenticated session",
+                    io::ErrorKind::NetworkUnreachable,
+                    "selected network interface changed",
                 )
                 .into());
             }
-            PHONE_PING => {
-                answer_ping(connection, ordered, metrics, &mut control, &header, arrival)?
+            let established = ordered.session_id().is_some();
+            let active_input = sink.has_active_input();
+            let now = Instant::now();
+            if !established && now >= session_start_deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "authenticated session-start CANCEL did not arrive",
+                )
+                .into());
             }
-            PHONE_TOUCH => {
-                let payload = &receive_buffer
-                    [RECORD_HEADER_SIZE..RECORD_HEADER_SIZE + header.payload_length as usize];
-                let record = TouchRecord::parse(&header, payload)?;
-                process_touch_record(
-                    connection,
+            check_active_watchdog(active_input, &control, ordered, metrics, now)?;
+            if established
+                && !active_input
+                && now.saturating_duration_since(control.last_idle_activity)
+                    >= IDLE_PEER_SILENCE_TIMEOUT
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "authenticated idle peer expired",
+                )
+                .into());
+            }
+            service_deferred(sink, stopping)?;
+            let mut max_wait = READ_TIMEOUT;
+            if active_input {
+                let remaining = ACTIVE_INPUT_SILENCE_TIMEOUT
+                    .saturating_sub(Instant::now().saturating_duration_since(control.last_committed_frame));
+                if remaining.is_zero() {
+                    check_active_watchdog(true, &control, ordered, metrics, Instant::now())?;
+                }
+                max_wait = max_wait.min(remaining);
+            }
+            if !established {
+                let remaining = session_start_deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "authenticated session-start CANCEL did not arrive",
+                    )
+                    .into());
+                }
+                max_wait = max_wait.min(remaining);
+            }
+            let (header, arrival) =
+                match waiter.receive(connection, &mut receive_buffer, sink, max_wait)? {
+                    ReceiveOutcome::Record(header, arrival) => (header, arrival),
+                    ReceiveOutcome::Consumed => {
+                        if let Some((reason, arrival)) = connection.last_diagnostic_discard.take() {
+                            let at = metrics.clock_nanos(arrival);
+                            metrics.record(crate::diagnostics::Event::new(
+                                crate::diagnostics::INGRESS,
+                                at,
+                                0,
+                                0,
+                                &[reason],
+                            ));
+                        }
+                        continue;
+                    }
+                    ReceiveOutcome::Empty => continue,
+                };
+            if header.message_type != PHONE_AUTH_ABORT {
+                check_active_watchdog(
+                    sink.has_active_input(),
+                    &control,
                     ordered,
-                    sink,
                     metrics,
-                    &mut control,
-                    &record,
-                    arrival,
-                    stopping,
+                    Instant::now(),
                 )?;
             }
-            _ => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "authenticated record type is invalid during gameplay",
-                )
-                .into());
+            match header.message_type {
+                PHONE_AUTH_ABORT => {
+                    connection.peer_aborted = true;
+                    return Err(io::Error::new(
+                        io::ErrorKind::ConnectionAborted,
+                        "phone ended the authenticated session",
+                    )
+                    .into());
+                }
+                PHONE_PING => {
+                    answer_ping(connection, ordered, metrics, &mut control, &header, arrival)?
+                }
+                PHONE_TOUCH => {
+                    let payload = &receive_buffer
+                        [RECORD_HEADER_SIZE..RECORD_HEADER_SIZE + header.payload_length as usize];
+                    let record = TouchRecord::parse(&header, payload)?;
+                    process_touch_record_with_scratch(
+                        connection,
+                        ordered,
+                        sink,
+                        metrics,
+                        &mut control,
+                        &record,
+                        arrival,
+                        stopping,
+                        &mut frame_scratch,
+                    )?;
+                }
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "authenticated record type is invalid during gameplay",
+                    )
+                    .into());
+                }
             }
         }
-    }
-    Ok(())
+        Ok(())
+    })();
+    drop(waiter);
+    connection.nonblocking = false;
+    result
 }
 
 fn answer_ping(
@@ -567,6 +652,7 @@ fn answer_ping(
 
 /// Apply every frame of one record in order, then send at most one ACK for
 /// the whole record.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn process_touch_record(
     connection: &mut SecureConnection,
@@ -578,38 +664,79 @@ fn process_touch_record(
     arrival: Instant,
     stopping: &AtomicBool,
 ) -> Result<(), SecureHostError> {
+    let mut frame_scratch = TouchFrame::default();
+    process_touch_record_with_scratch(
+        connection,
+        ordered,
+        sink,
+        metrics,
+        control,
+        record,
+        arrival,
+        stopping,
+        &mut frame_scratch,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_touch_record_with_scratch(
+    connection: &mut SecureConnection,
+    ordered: &mut OrderedFrames,
+    sink: &mut impl InputSink,
+    metrics: &mut HostMetrics,
+    control: &mut GameplayState,
+    record: &TouchRecord<'_>,
+    arrival: Instant,
+    stopping: &AtomicBool,
+    frame: &mut TouchFrame,
+) -> Result<(), SecureHostError> {
     let session_id = record.session_id();
-    if ordered
-        .session_id()
-        .is_some_and(|current| current != session_id)
-    {
+    let same_session = ordered.session_id() == Some(session_id);
+    if ordered.session_id().is_some() && !same_session {
         return Err(SecureHostError::Authentication(
             "a new gameplay session requires fresh IK",
         ));
     }
+    let record_metrics = metrics.enabled();
+    let first_sequence = record.first_sequence();
+    let mut offset = 0;
     let mut progressed = false;
-    for frame in record.frames() {
-        receive_ordered(ordered, metrics, frame, arrival);
+    for index in 0..record.frame_count() {
+        let sequence = first_sequence + index as u64;
+        if same_session && !record_metrics && sequence < ordered.expected_sequence() {
+            offset = record.skip_frame(offset);
+            continue;
+        }
+        offset = record.decode_frame_into(index, offset, frame);
         // Commit per frame: the first sample reaches the OS before the rest
         // of the record is decoded.
-        progressed |= commit_ready(ordered, sink, metrics, stopping)?;
+        progressed |= receive_and_commit_ordered(ordered, sink, metrics, frame, arrival, stopping)?;
     }
+    let now = Instant::now();
     if progressed {
-        control.last_committed_frame = Instant::now();
-        control.last_idle_activity = control.last_committed_frame;
+        control.last_committed_frame = now;
+        control.last_idle_activity = now;
     }
     // Frames ahead of the session-start CANCEL are not acknowledged.
     if ordered.session_id() != Some(session_id) {
         return Ok(());
     }
     send_ack(
-        connection, ordered, metrics, control, session_id, progressed,
+        connection,
+        ordered,
+        metrics,
+        control,
+        session_id,
+        progressed,
+        now,
+        record.send_nanos(),
     )
 }
 
 /// One ACK per record. Progress always gets one; a record that changed
 /// nothing gets one too (its sender may have lost the previous ACK) unless
 /// it is the immediate twin of the identical ACK.
+#[allow(clippy::too_many_arguments)]
 fn send_ack(
     connection: &mut SecureConnection,
     ordered: &OrderedFrames,
@@ -617,23 +744,27 @@ fn send_ack(
     control: &mut GameplayState,
     session_id: u64,
     progressed: bool,
+    now: Instant,
+    record_send_nanos: u64,
 ) -> Result<(), SecureHostError> {
     let ack = SentAck {
         cumulative: ordered.acknowledged_sequence(),
         selective: ordered.selective_ack(),
-        at: Instant::now(),
+        at: now,
+        record_send_nanos,
     };
+    let holdoff = connection.binding.duplicate_ack_holdoff();
     if !progressed
         && control
             .last_ack
-            .is_some_and(|last| last.makes_redundant(&ack))
+            .is_some_and(|last| last.makes_redundant(&ack, holdoff))
     {
         return Ok(());
     }
     control.last_ack = Some(ack);
     let payload = control
         .parameters
-        .encode_control(metrics.clock_nanos(Instant::now()), ack.selective);
+        .encode_control(metrics.clock_nanos(now), ack.selective);
     let result = connection.send_record(
         HOST_ACK,
         session_id,
@@ -651,6 +782,124 @@ fn send_ack(
     result
 }
 
+/// Holds the confined discovery socket and its interface-validation clock
+/// across discovery slices so quiet waits neither query the OS credential store
+/// nor drop datagrams while rebinding every second. Credentials are reloaded
+/// only when a candidate IK message 1 arrives, so out-of-band pairing changes
+/// take effect immediately and the static host private key is never retained
+/// while idle or in gameplay.
+pub struct RememberedAcceptor {
+    transport: TransportKind,
+    port: u16,
+    bound: Option<BoundListener>,
+}
+
+/// A confined socket, the interface it was selected on, when that interface
+/// last passed full validation, and the tether identity cached for it.
+type BoundListener = (
+    UdpSocket,
+    ListenerInterface,
+    ValidationClock,
+    Option<TetherBinding>,
+);
+
+impl RememberedAcceptor {
+    pub fn load(transport: TransportKind, port: u16) -> Result<Self, SecureHostError> {
+        let credentials = credentials::load_or_create()?;
+        if credentials.paired_phone_public_key().is_none() {
+            return Err(SecureHostError::NotPaired);
+        }
+        Ok(Self {
+            transport,
+            port,
+            bound: None,
+        })
+    }
+
+    pub fn accept(&mut self, deadline: Instant) -> Result<PendingSession, SecureHostError> {
+        if self.bound.is_none() {
+            let (socket, listener, validation) = bind_socket(self.transport, self.port)?;
+            self.bound = Some((socket, listener, validation, None));
+        }
+        let discovered = {
+            let (socket, listener, validation, cached_tether) =
+                self.bound.as_mut().expect("listener bound above");
+            wait_for_envelope_with_check(
+                socket,
+                deadline,
+                self.transport,
+                listener,
+                validation,
+                cached_tether,
+                None,
+                |envelope| envelope.kind == IK_MESSAGE_1 && envelope.step == 1,
+            )
+        };
+        let Discovered {
+            raw: request,
+            envelope,
+            peer,
+            binding,
+        } = match discovered {
+            Ok(value) => value,
+            Err(error @ SecureHostError::TimedOut(_)) => return Err(error),
+            Err(error) => {
+                // Rebind on interface or socket errors so the next slice picks up changes.
+                self.bound = None;
+                return Err(error);
+            }
+        };
+        // Take the socket before verifying IK so invalid or spoofed packets also
+        // drop any queued backlog instead of stalling behind the retry backoff.
+        let (socket, listener, validation, _) = self.bound.take().expect("listener bound above");
+        let credentials = credentials::load_or_create()?;
+        let expected_phone = *credentials
+            .paired_phone_public_key()
+            .ok_or(SecureHostError::NotPaired)?;
+        let mut handshake = build_handshake(
+            IK_NAME,
+            false,
+            credentials.private_key(),
+            None,
+            &prologue(self.transport, envelope.exchange_id),
+        )?;
+        drop(credentials);
+        let mut payload = [0_u8; MAX_DATAGRAM_SIZE];
+        if handshake.read_message(&envelope.payload, &mut payload)? != 0 {
+            return Err(SecureHostError::Authentication(
+                "IK message 1 carried a payload",
+            ));
+        }
+        if handshake.get_remote_static() != Some(expected_phone.as_slice()) {
+            return Err(SecureHostError::Authentication("unpaired phone identity"));
+        }
+        Ok(PendingSession {
+            socket,
+            peer,
+            binding,
+            listener: Some(listener),
+            validation,
+            handshake,
+            request,
+            exchange_id: envelope.exchange_id,
+            transport: self.transport,
+        })
+    }
+
+    /// Returns the confined unconnected listener socket after a clean timeout or
+    /// peer abort so port 42825 stays continuously open across recoveries
+    /// without re-enumerating adapters via `GetAdaptersAddresses`. The listener
+    /// keeps its true validation age: returning a socket validates nothing.
+    pub fn return_listener(&mut self, connection: SecureConnection) {
+        let Some(bound) = connection.into_reusable_listener() else {
+            return;
+        };
+        if bound.0.set_read_timeout(Some(DISCOVERY_SLICE)).is_ok() {
+            self.bound = Some(bound);
+        }
+    }
+}
+
 /// Wait for a remembered phone's IK message 1 and authenticate its identity.
 /// The host has not answered yet: the caller vets the route first, so a
 /// refused path never starts a session on the phone.
@@ -659,44 +908,7 @@ pub fn accept_remembered(
     port: u16,
     deadline: Instant,
 ) -> Result<PendingSession, SecureHostError> {
-    let credentials = credentials::load_or_create()?;
-    let expected_phone = *credentials
-        .paired_phone_public_key()
-        .ok_or(SecureHostError::NotPaired)?;
-    let (socket, listener) = bind_socket(transport, port)?;
-    let Discovered {
-        raw: request,
-        envelope,
-        peer,
-        binding,
-    } = wait_for_envelope(&socket, deadline, transport, &listener, |envelope| {
-        envelope.kind == IK_MESSAGE_1 && envelope.step == 1
-    })?;
-    let mut handshake = build_handshake(
-        IK_NAME,
-        false,
-        credentials.private_key(),
-        None,
-        &prologue(transport, envelope.exchange_id),
-    )?;
-    let mut payload = [0_u8; MAX_DATAGRAM_SIZE];
-    if handshake.read_message(&envelope.payload, &mut payload)? != 0 {
-        return Err(SecureHostError::Authentication(
-            "IK message 1 carried a payload",
-        ));
-    }
-    if handshake.get_remote_static() != Some(expected_phone.as_slice()) {
-        return Err(SecureHostError::Authentication("unpaired phone identity"));
-    }
-    Ok(PendingSession {
-        socket,
-        peer,
-        binding,
-        handshake,
-        request,
-        exchange_id: envelope.exchange_id,
-        transport,
-    })
+    RememberedAcceptor::load(transport, port)?.accept(deadline)
 }
 
 /// An authenticated IK message 1 the host has not answered yet.
@@ -704,6 +916,8 @@ pub struct PendingSession {
     socket: UdpSocket,
     peer: SocketAddr,
     binding: NetworkBinding,
+    listener: Option<ListenerInterface>,
+    validation: ValidationClock,
     handshake: HandshakeState,
     request: Vec<u8>,
     exchange_id: [u8; 16],
@@ -720,7 +934,9 @@ impl PendingSession {
     }
 
     pub fn revalidate_interface(&self) -> Result<(), SecureHostError> {
-        self.binding.revalidate(self.peer)
+        self.binding.revalidate(self.peer)?;
+        self.validation.mark_now();
+        Ok(())
     }
 
     /// Answer with IK message 2. Its encrypted payload carries the session
@@ -743,15 +959,22 @@ impl PendingSession {
         )?;
         send_plain_redundant(&self.socket, &response, self.peer)?;
         let cipher = RecordCipher::from_handshake(&mut self.handshake, false)?;
-        self.socket.connect(self.peer)?;
         self.socket.set_read_timeout(Some(READ_TIMEOUT))?;
-        Ok(SecureConnection::new(
-            self.socket,
-            self.peer,
-            self.binding,
+        Ok(SecureConnection {
+            socket: self.socket,
+            peer: self.peer,
+            binding: self.binding,
+            listener: self.listener,
+            validation: self.validation,
             cipher,
-            Some((self.request, response)),
-        ))
+            cached_handshake: Some((self.request, response)),
+            last_cached_handshake_reply: Some(Instant::now()),
+            send_buffer: [0; MAX_DATAGRAM_SIZE],
+            last_diagnostic_discard: None,
+            peer_aborted: false,
+            nonblocking: false,
+            connected: false,
+        })
     }
 }
 
@@ -759,13 +982,18 @@ pub struct SecureConnection {
     socket: UdpSocket,
     peer: SocketAddr,
     binding: NetworkBinding,
+    listener: Option<ListenerInterface>,
+    validation: ValidationClock,
     cipher: RecordCipher,
     /// The handshake request and our reply, resent verbatim until the phone
     /// proves it holds the split keys.
     cached_handshake: Option<(Vec<u8>, Vec<u8>)>,
+    last_cached_handshake_reply: Option<Instant>,
     send_buffer: [u8; MAX_DATAGRAM_SIZE],
     last_diagnostic_discard: Option<(u64, Instant)>,
     peer_aborted: bool,
+    nonblocking: bool,
+    connected: bool,
 }
 
 pub struct InterfaceMonitor {
@@ -792,19 +1020,35 @@ impl SecureConnection {
         socket: UdpSocket,
         peer: SocketAddr,
         binding: NetworkBinding,
+        validation: ValidationClock,
         cipher: RecordCipher,
         cached_handshake: Option<(Vec<u8>, Vec<u8>)>,
     ) -> Self {
+        let last_cached_handshake_reply = cached_handshake.as_ref().map(|_| Instant::now());
         Self {
             socket,
             peer,
             binding,
+            listener: None,
+            validation,
             cipher,
             cached_handshake,
+            last_cached_handshake_reply,
             send_buffer: [0; MAX_DATAGRAM_SIZE],
             last_diagnostic_discard: None,
             peer_aborted: false,
+            nonblocking: false,
+            connected: true,
         }
+    }
+
+    fn into_reusable_listener(self) -> Option<BoundListener> {
+        if self.connected {
+            return None;
+        }
+        let tether = self.binding.into_tether();
+        self.listener
+            .map(|listener| (self.socket, listener, self.validation, tether))
     }
 
     pub fn peer(&self) -> SocketAddr {
@@ -816,14 +1060,19 @@ impl SecureConnection {
     }
 
     pub fn revalidate_interface(&self) -> Result<(), SecureHostError> {
-        self.binding.revalidate(self.peer)
+        self.binding.revalidate(self.peer)?;
+        self.validation.mark_now();
+        Ok(())
     }
 
+    /// Revalidate in the background once the last full validation is
+    /// `interval` old, counting any age inherited from a reused listener.
     pub fn monitor_interface(
         &self,
         interval: Duration,
     ) -> Result<InterfaceMonitor, SecureHostError> {
         let binding = self.binding.clone();
+        let validation = self.validation.clone();
         let peer = self.peer;
         let changed = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(false));
@@ -832,15 +1081,20 @@ impl SecureConnection {
         let handle = thread::Builder::new()
             .name("interface monitor".to_owned())
             .spawn(move || {
+                crate::platform::lower_background_priority();
                 while !monitor_stop.load(Ordering::Acquire) {
-                    thread::park_timeout(interval);
-                    if monitor_stop.load(Ordering::Acquire) {
-                        break;
+                    let remaining = interval.saturating_sub(validation.elapsed());
+                    if !remaining.is_zero() {
+                        // Early wakeups loop back to the stop check and the
+                        // time still left.
+                        thread::park_timeout(remaining);
+                        continue;
                     }
                     if binding.revalidate(peer).is_err() {
                         monitor_changed.store(true, Ordering::Release);
                         break;
                     }
+                    validation.mark_now();
                 }
             })?;
         Ok(InterfaceMonitor {
@@ -873,30 +1127,58 @@ impl SecureConnection {
         &mut self,
         bytes: &mut [u8; MAX_DATAGRAM_SIZE],
     ) -> Result<Option<(RecordHeader, Instant)>, SecureHostError> {
+        match self.receive_record_outcome(bytes)? {
+            ReceiveOutcome::Record(header, arrival) => Ok(Some((header, arrival))),
+            ReceiveOutcome::Consumed | ReceiveOutcome::Empty => Ok(None),
+        }
+    }
+
+    fn receive_record_outcome(
+        &mut self,
+        bytes: &mut [u8; MAX_DATAGRAM_SIZE],
+    ) -> Result<ReceiveOutcome, SecureHostError> {
         self.last_diagnostic_discard = None;
         let (count, peer, ingress) = match receive_datagram(&self.socket, bytes) {
             Ok(value) => value,
-            Err(error) if is_timeout(&error) => return Ok(None),
+            Err(error) if is_timeout(&error) => return Ok(ReceiveOutcome::Empty),
+            // The kernel already dequeued the datagram. Anyone who can reach the
+            // port can send one, so it must not end an authenticated session.
+            Err(error) if is_message_too_long(&error) => {
+                self.last_diagnostic_discard = Some((DISCARD_MALFORMED, Instant::now()));
+                return Ok(ReceiveOutcome::Consumed);
+            }
             Err(error) => return Err(error.into()),
         };
         let arrival = Instant::now();
         if peer != self.peer || !self.binding.accepts_ingress(ingress) {
             self.last_diagnostic_discard = Some((DISCARD_FOREIGN, arrival));
-            return Ok(None);
+            return Ok(ReceiveOutcome::Consumed);
         }
         let datagram = &mut bytes[..count];
         if let Some((request, response)) = self.cached_handshake.as_ref()
             && datagram == request
         {
-            send_plain_connected_redundant(&self.socket, response)?;
-            return Ok(None);
+            let allow_resend = self
+                .last_cached_handshake_reply
+                .is_none_or(|last| arrival.saturating_duration_since(last) >= DUPLICATE_ACK_HOLDOFF);
+            if allow_resend {
+                send_plain_peer_redundant(
+                    &self.socket,
+                    response,
+                    self.peer,
+                    self.connected,
+                    self.nonblocking,
+                )?;
+                self.last_cached_handshake_reply = Some(arrival);
+            }
+            return Ok(ReceiveOutcome::Consumed);
         }
         match self.cipher.open_in_place(Direction::PhoneToHost, datagram) {
             Ok(record) => {
                 // Once the peer proves possession of the split key it cannot
                 // still need a retransmitted plaintext handshake response.
                 self.cached_handshake = None;
-                Ok(Some((record, arrival)))
+                Ok(ReceiveOutcome::Record(record, arrival))
             }
             Err(error) => {
                 let reason = match error {
@@ -910,7 +1192,7 @@ impl SecureConnection {
                     error => return Err(error.into()),
                 };
                 self.last_diagnostic_discard = Some((reason, arrival));
-                Ok(None)
+                Ok(ReceiveOutcome::Consumed)
             }
         }
     }
@@ -933,7 +1215,13 @@ impl SecureConnection {
             payload,
             &mut self.send_buffer,
         )?;
-        let sent = self.socket.send(&self.send_buffer[..length])?;
+        let sent = send_peer(
+            &self.socket,
+            &self.send_buffer[..length],
+            self.peer,
+            self.connected,
+            self.nonblocking,
+        )?;
         if sent != length {
             return Err(io::Error::new(
                 io::ErrorKind::WriteZero,
@@ -979,6 +1267,272 @@ impl SecureConnection {
 
     fn send_abort(&mut self, session_id: u64, reason: u16) -> Result<(), SecureHostError> {
         self.send_redundant(HOST_AUTH_ABORT, session_id, 0, 0, || reason.to_le_bytes())
+    }
+}
+
+enum ReceiveOutcome {
+    Record(RecordHeader, Instant),
+    Consumed,
+    Empty,
+}
+
+fn send_peer(
+    socket: &UdpSocket,
+    bytes: &[u8],
+    peer: SocketAddr,
+    connected: bool,
+    nonblocking: bool,
+) -> io::Result<usize> {
+    let transmit = || {
+        if connected {
+            socket.send(bytes)
+        } else {
+            socket.send_to(bytes, peer)
+        }
+    };
+    if !nonblocking {
+        return transmit();
+    }
+    let mut started = None;
+    loop {
+        match transmit() {
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                if started.get_or_insert_with(Instant::now).elapsed() >= WRITE_TIMEOUT {
+                    return Err(error);
+                }
+                thread::yield_now();
+            }
+            result => return result,
+        }
+    }
+}
+
+/// Waits for socket readability with sub-millisecond timer fidelity whenever
+/// the sink has a deferred re-press edge, avoiding per-edge `SO_RCVTIMEO` churn.
+#[cfg(windows)]
+struct ReadWaiter {
+    socket: SOCKET,
+    read_event: WSAEVENT,
+    timer: HANDLE,
+}
+
+#[cfg(windows)]
+impl ReadWaiter {
+    fn new(socket: &UdpSocket) -> io::Result<Self> {
+        let raw = socket.as_raw_socket() as SOCKET;
+        let read_event = unsafe { WSACreateEvent() };
+        if read_event == 0 {
+            return Err(io::Error::from_raw_os_error(unsafe { WSAGetLastError() }));
+        }
+        let timer = unsafe {
+            let high_res = CreateWaitableTimerExW(
+                std::ptr::null(),
+                std::ptr::null(),
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                TIMER_ALL_ACCESS,
+            );
+            if high_res.is_null() {
+                CreateWaitableTimerExW(std::ptr::null(), std::ptr::null(), 0, TIMER_ALL_ACCESS)
+            } else {
+                high_res
+            }
+        };
+        if timer.is_null() {
+            let error = io::Error::last_os_error();
+            unsafe { WSACloseEvent(read_event) };
+            return Err(error);
+        }
+        if unsafe { WSAEventSelect(raw, read_event, FD_READ as i32) } == SOCKET_ERROR {
+            let error = io::Error::from_raw_os_error(unsafe { WSAGetLastError() });
+            unsafe {
+                CloseHandle(timer);
+                WSACloseEvent(read_event);
+            }
+            return Err(error);
+        }
+        Ok(Self {
+            socket: raw,
+            read_event,
+            timer,
+        })
+    }
+
+    fn is_nonblocking(&self) -> bool {
+        true
+    }
+
+    fn receive(
+        &mut self,
+        connection: &mut SecureConnection,
+        buffer: &mut [u8; MAX_DATAGRAM_SIZE],
+        sink: &impl InputSink,
+        max_wait: Duration,
+    ) -> Result<ReceiveOutcome, SecureHostError> {
+        let outcome = connection.receive_record_outcome(buffer)?;
+        if !matches!(outcome, ReceiveOutcome::Empty) {
+            return Ok(outcome);
+        }
+        let mut wait_duration = max_wait.min(READ_TIMEOUT);
+        if let Some(deadline) = sink.next_deadline() {
+            wait_duration = wait_duration.min(deadline.saturating_duration_since(Instant::now()));
+        }
+        if wait_duration.is_zero() {
+            return Ok(ReceiveOutcome::Empty);
+        }
+        let (signaled, timer_armed) = if wait_duration < READ_TIMEOUT {
+            let ticks_100ns =
+                (wait_duration.as_nanos().div_ceil(100)).clamp(1, i64::MAX as u128) as i64;
+            let due = -ticks_100ns;
+            if unsafe { SetWaitableTimer(self.timer, &due, 0, None, std::ptr::null(), 0) } == 0 {
+                return Err(io::Error::last_os_error().into());
+            }
+            let handles = [self.read_event as HANDLE, self.timer];
+            (
+                unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) },
+                true,
+            )
+        } else {
+            let handles = [self.read_event as HANDLE];
+            (
+                unsafe {
+                    WaitForMultipleObjects(1, handles.as_ptr(), 0, READ_TIMEOUT.as_millis() as u32)
+                },
+                false,
+            )
+        };
+        if signaled == WAIT_FAILED {
+            return Err(io::Error::last_os_error().into());
+        }
+        if signaled == WAIT_OBJECT_0 {
+            if timer_armed {
+                unsafe {
+                    let _ = CancelWaitableTimer(self.timer);
+                }
+            }
+            let mut events: WSANETWORKEVENTS = unsafe { std::mem::zeroed() };
+            let _ = unsafe { WSAEnumNetworkEvents(self.socket, self.read_event, &mut events) };
+            return connection.receive_record_outcome(buffer);
+        }
+        Ok(ReceiveOutcome::Empty)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ReadWaiter {
+    fn drop(&mut self) {
+        let mut blocking = 0_u32;
+        unsafe {
+            let _ = WSAEventSelect(self.socket, 0, 0);
+            let _ = ioctlsocket(self.socket, FIONBIO, &mut blocking);
+            CloseHandle(self.timer);
+            WSACloseEvent(self.read_event);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct ReadWaiter {
+    fd: RawFd,
+}
+
+#[cfg(target_os = "linux")]
+impl ReadWaiter {
+    fn new(socket: &UdpSocket) -> io::Result<Self> {
+        socket.set_nonblocking(true)?;
+        Ok(Self {
+            fd: socket.as_raw_fd(),
+        })
+    }
+
+    fn is_nonblocking(&self) -> bool {
+        true
+    }
+
+    fn receive(
+        &mut self,
+        connection: &mut SecureConnection,
+        buffer: &mut [u8; MAX_DATAGRAM_SIZE],
+        sink: &impl InputSink,
+        max_wait: Duration,
+    ) -> Result<ReceiveOutcome, SecureHostError> {
+        let outcome = connection.receive_record_outcome(buffer)?;
+        if !matches!(outcome, ReceiveOutcome::Empty) {
+            return Ok(outcome);
+        }
+        let mut timeout = max_wait.min(READ_TIMEOUT);
+        if let Some(deadline) = sink.next_deadline() {
+            timeout = timeout.min(deadline.saturating_duration_since(Instant::now()));
+        }
+        if timeout.is_zero() {
+            return Ok(ReceiveOutcome::Empty);
+        }
+        let mut pollfd = libc::pollfd {
+            fd: self.fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let spec = libc::timespec {
+            tv_sec: timeout.as_secs() as libc::time_t,
+            tv_nsec: timeout.subsec_nanos() as _,
+        };
+        let ready = unsafe { libc::ppoll(&mut pollfd, 1, &spec, std::ptr::null()) };
+        if ready < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                return Ok(ReceiveOutcome::Empty);
+            }
+            return Err(error.into());
+        }
+        if ready == 0 {
+            return Ok(ReceiveOutcome::Empty);
+        }
+        connection.receive_record_outcome(buffer)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for ReadWaiter {
+    fn drop(&mut self) {
+        unsafe {
+            let flags = libc::fcntl(self.fd, libc::F_GETFL);
+            if flags >= 0 {
+                let _ = libc::fcntl(self.fd, libc::F_SETFL, flags & !libc::O_NONBLOCK);
+            }
+        }
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+struct ReadWaiter {
+    read_timeout: Duration,
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+impl ReadWaiter {
+    fn new(socket: &UdpSocket) -> io::Result<Self> {
+        socket.set_read_timeout(Some(READ_TIMEOUT))?;
+        Ok(Self {
+            read_timeout: READ_TIMEOUT,
+        })
+    }
+
+    fn is_nonblocking(&self) -> bool {
+        false
+    }
+
+    fn receive(
+        &mut self,
+        connection: &mut SecureConnection,
+        buffer: &mut [u8; MAX_DATAGRAM_SIZE],
+        sink: &impl InputSink,
+        max_wait: Duration,
+    ) -> Result<ReceiveOutcome, SecureHostError> {
+        let wanted = deferred_read_timeout(sink, max_wait.min(READ_TIMEOUT));
+        if wanted != self.read_timeout {
+            connection.set_read_timeout(wanted)?;
+            self.read_timeout = wanted;
+        }
+        connection.receive_record_outcome(buffer)
     }
 }
 
@@ -1055,17 +1609,81 @@ fn require_pair_abort(record: &OpenedRecord) -> Result<(), SecureHostError> {
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct ListenerInterface {
     local: Ipv4Addr,
+    netmask: Ipv4Addr,
     index: u32,
     name: String,
+}
+
+/// When the selected interface last passed full validation. Clones share one
+/// timestamp, so background validation is visible wherever the listener goes.
+#[derive(Clone, Debug)]
+struct ValidationClock {
+    origin: Instant,
+    last_nanos: Arc<AtomicU64>,
+}
+
+impl ValidationClock {
+    /// Start a clock for an interface that was validated just now.
+    fn new() -> Self {
+        Self {
+            origin: Instant::now(),
+            last_nanos: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    fn elapsed(&self) -> Duration {
+        self.origin.elapsed().saturating_sub(Duration::from_nanos(
+            self.last_nanos.load(Ordering::Acquire),
+        ))
+    }
+
+    /// Call only after a full validation succeeded.
+    fn mark_now(&self) {
+        self.last_nanos
+            .fetch_max(duration_nanos(self.origin.elapsed()), Ordering::AcqRel);
+    }
+
+    fn is_stale(&self) -> bool {
+        self.elapsed() >= INTERFACE_REVALIDATE
+    }
+
+    /// Pretend the last validation happened `age` ago.
+    #[cfg(test)]
+    fn age(&mut self, age: Duration) {
+        self.origin = Instant::now() - age;
+        self.last_nanos.store(0, Ordering::Release);
+    }
 }
 
 fn bind_socket(
     transport: TransportKind,
     port: u16,
-) -> Result<(UdpSocket, ListenerInterface), SecureHostError> {
+) -> Result<(UdpSocket, ListenerInterface, ValidationClock), SecureHostError> {
     let listener = select_listener_interface(transport)?;
+    let validation = ValidationClock::new();
     let socket = bind_listener_socket(&listener, port)?;
-    Ok((socket, listener))
+    Ok((socket, listener, validation))
+}
+
+/// Re-run full interface selection once the last validation is too old to
+/// vouch for the listener's address.
+fn refresh_listener(
+    transport: TransportKind,
+    listener: &ListenerInterface,
+    validation: &ValidationClock,
+    cached_tether: &mut Option<TetherBinding>,
+) -> Result<(), SecureHostError> {
+    if !validation.is_stale() {
+        return Ok(());
+    }
+    if select_listener_interface(transport)? != *listener {
+        return Err(SecureHostError::Interface(
+            "selected discovery interface changed".to_owned(),
+        ));
+    }
+    *cached_tether = None;
+    validation.mark_now();
+    Ok(())
 }
 
 fn bind_listener_socket(listener: &ListenerInterface, port: u16) -> io::Result<UdpSocket> {
@@ -1110,6 +1728,7 @@ fn select_listener_interface(
         if accepted {
             let candidate = ListenerInterface {
                 local: address.ip,
+                netmask: address.netmask,
                 index,
                 name: interface.name,
             };
@@ -1268,29 +1887,65 @@ struct Discovered {
     binding: NetworkBinding,
 }
 
+fn check_pairing_cancel(commands: Option<&Receiver<PairCommand>>) -> Result<(), SecureHostError> {
+    let Some(commands) = commands else {
+        return Ok(());
+    };
+    loop {
+        match commands.try_recv() {
+            Ok(PairCommand::Cancel) | Err(TryRecvError::Disconnected) => {
+                return Err(SecureHostError::Cancelled);
+            }
+            // Premature Approve before pattern confirmation must never authorize pairing.
+            Ok(PairCommand::Approve) => continue,
+            Err(TryRecvError::Empty) => return Ok(()),
+        }
+    }
+}
+
 fn wait_for_envelope(
     socket: &UdpSocket,
     deadline: Instant,
     transport: TransportKind,
     listener: &ListenerInterface,
+    validation: &ValidationClock,
+    commands: Option<&Receiver<PairCommand>>,
+    predicate: impl Fn(&OwnedEnvelope) -> bool,
+) -> Result<Discovered, SecureHostError> {
+    let mut cached_tether = None;
+    wait_for_envelope_with_check(
+        socket,
+        deadline,
+        transport,
+        listener,
+        validation,
+        &mut cached_tether,
+        commands,
+        predicate,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn wait_for_envelope_with_check(
+    socket: &UdpSocket,
+    deadline: Instant,
+    transport: TransportKind,
+    listener: &ListenerInterface,
+    validation: &ValidationClock,
+    cached_tether: &mut Option<TetherBinding>,
+    commands: Option<&Receiver<PairCommand>>,
     predicate: impl Fn(&OwnedEnvelope) -> bool,
 ) -> Result<Discovered, SecureHostError> {
     let mut bytes = [0_u8; MAX_DATAGRAM_SIZE];
-    let mut last_interface_check = Instant::now();
     while Instant::now() < deadline {
-        if last_interface_check.elapsed() >= INTERFACE_REVALIDATE {
-            if select_listener_interface(transport)? != *listener {
-                return Err(SecureHostError::Interface(
-                    "selected discovery interface changed".to_owned(),
-                ));
-            }
-            last_interface_check = Instant::now();
-        }
+        check_pairing_cancel(commands)?;
+        refresh_listener(transport, listener, validation, cached_tether)?;
         let (count, peer, ingress) = match receive_datagram(socket, &mut bytes) {
             Ok(value) => value,
-            Err(error) if is_timeout(&error) => continue,
+            Err(error) if is_timeout(&error) || is_message_too_long(&error) => continue,
             Err(error) => return Err(error.into()),
         };
+        check_pairing_cancel(commands)?;
         if !listener_accepts_ingress(listener, ingress) {
             continue;
         }
@@ -1306,9 +1961,23 @@ fn wait_for_envelope(
         if !predicate(&envelope) {
             continue;
         }
-        let binding = match NetworkBinding::for_peer(peer, transport, listener) {
-            Ok(binding) => binding,
-            Err(_) => continue,
+        // The receive can outlast the validation that preceded it, and the fast
+        // path trusts the listener's address without enumerating adapters.
+        refresh_listener(transport, listener, validation, cached_tether)?;
+        let binding = match NetworkBinding::for_peer_fast(
+            peer,
+            transport,
+            listener,
+            cached_tether.as_ref(),
+        ) {
+            Some(binding) => binding,
+            None => match NetworkBinding::for_peer(peer, transport, listener) {
+                Ok(binding) => {
+                    validation.mark_now();
+                    binding
+                }
+                Err(_) => continue,
+            },
         };
         return Ok(Discovered {
             raw: bytes[..count].to_vec(),
@@ -1336,20 +2005,23 @@ fn wait_for_handshake_step(
     socket: &UdpSocket,
     peer: SocketAddr,
     binding: &NetworkBinding,
+    commands: Option<&Receiver<PairCommand>>,
     step: HandshakeStep<'_>,
 ) -> Result<Vec<u8>, SecureHostError> {
     let mut bytes = [0_u8; MAX_DATAGRAM_SIZE];
     let mut last_interface_check = Instant::now();
     while Instant::now() < step.deadline {
+        check_pairing_cancel(commands)?;
         if last_interface_check.elapsed() >= INTERFACE_REVALIDATE {
             binding.revalidate(peer)?;
             last_interface_check = Instant::now();
         }
         let (count, source, ingress) = match receive_datagram(socket, &mut bytes) {
             Ok(value) => value,
-            Err(error) if is_timeout(&error) => continue,
+            Err(error) if is_timeout(&error) || is_message_too_long(&error) => continue,
             Err(error) => return Err(error.into()),
         };
+        check_pairing_cancel(commands)?;
         if source != peer {
             continue;
         }
@@ -1417,9 +2089,15 @@ fn send_plain_redundant(
     Ok(())
 }
 
-fn send_plain_connected_redundant(socket: &UdpSocket, bytes: &[u8]) -> Result<(), SecureHostError> {
+fn send_plain_peer_redundant(
+    socket: &UdpSocket,
+    bytes: &[u8],
+    peer: SocketAddr,
+    connected: bool,
+    nonblocking: bool,
+) -> Result<(), SecureHostError> {
     for _ in 0..REDUNDANT_COPIES {
-        let sent = socket.send(bytes)?;
+        let sent = send_peer(socket, bytes, peer, connected, nonblocking)?;
         if sent != bytes.len() {
             return Err(io::Error::new(io::ErrorKind::WriteZero, "short pairing datagram").into());
         }
@@ -1444,6 +2122,53 @@ enum NetworkBinding {
 }
 
 impl NetworkBinding {
+    /// Fast route verification for a recently validated listener, using only
+    /// `peer_routes_via_listener` instead of ~4.1 ms `GetAdaptersAddresses`.
+    /// Any mismatch or missing cached USB tether falls back to full `for_peer`.
+    fn for_peer_fast(
+        peer: SocketAddr,
+        transport: TransportKind,
+        listener: &ListenerInterface,
+        cached_tether: Option<&TetherBinding>,
+    ) -> Option<Self> {
+        let IpAddr::V4(peer_ip) = peer.ip() else {
+            return None;
+        };
+        if !private_ipv4(peer_ip) {
+            return None;
+        }
+        let mask = u32::from_be_bytes(listener.netmask.octets());
+        if mask == 0 {
+            return None;
+        }
+        let local_value = u32::from_be_bytes(listener.local.octets());
+        let peer_value = u32::from_be_bytes(peer_ip.octets());
+        if local_value & mask != peer_value & mask {
+            return None;
+        }
+        if !peer_routes_via_listener(peer, listener) {
+            return None;
+        }
+        match transport {
+            TransportKind::Wifi => Some(Self::Wifi {
+                local: listener.local,
+                peer_network: peer_value & mask,
+                mask,
+                interface_index: Some(listener.index),
+            }),
+            TransportKind::Usb => {
+                let tether = cached_tether?;
+                if tether.interface_index() != listener.index {
+                    return None;
+                }
+                Some(Self::Usb {
+                    binding: tether.clone(),
+                    listener: listener.clone(),
+                })
+            }
+        }
+    }
+
     fn for_peer(
         peer: SocketAddr,
         transport: TransportKind,
@@ -1456,7 +2181,10 @@ impl NetworkBinding {
                         "phone is not on a confirmed Android USB-tether interface".to_owned(),
                     )
                 })?;
-                if binding.interface_index() != listener.index {
+                // The index alone would accept a new address on the same adapter.
+                if binding.interface_index() != listener.index
+                    || !peer_routes_via_listener(peer, listener)
+                {
                     return Err(SecureHostError::Interface(
                         "USB probe arrived outside the selected tether interface".to_owned(),
                     ));
@@ -1484,9 +2212,15 @@ impl NetworkBinding {
             #[cfg(test)]
             Self::Loopback => Ok(()),
             Self::Usb { binding, listener } => {
-                binding.verify_peer(peer)?;
-                let current = tether_ipv4_interfaces()?;
-                if current.contains(&(listener.local, listener.index)) {
+                #[cfg(windows)]
+                let matches_listener =
+                    binding.verify_peer_and_ipv4(peer, listener.local, listener.index)?;
+                #[cfg(not(windows))]
+                let matches_listener = {
+                    binding.verify_peer(peer)?;
+                    tether_ipv4_interfaces()?.contains(&(listener.local, listener.index))
+                };
+                if matches_listener {
                     Ok(())
                 } else {
                     Err(SecureHostError::Interface(
@@ -1522,7 +2256,23 @@ impl NetworkBinding {
         }
     }
 
+    fn duplicate_ack_holdoff(&self) -> Duration {
+        match self {
+            Self::Wifi { .. } => WIFI_DUPLICATE_ACK_HOLDOFF,
+            #[cfg(test)]
+            Self::Loopback => DUPLICATE_ACK_HOLDOFF,
+            Self::Usb { .. } => DUPLICATE_ACK_HOLDOFF,
+        }
+    }
+
     fn tether(&self) -> Option<&TetherBinding> {
+        match self {
+            Self::Usb { binding, .. } => Some(binding),
+            _ => None,
+        }
+    }
+
+    fn into_tether(self) -> Option<TetherBinding> {
         match self {
             Self::Usb { binding, .. } => Some(binding),
             _ => None,
@@ -1554,6 +2304,38 @@ impl NetworkBinding {
     }
 }
 
+/// Whether the route to `peer` leaves through the listener's interface and from
+/// its address. The source address catches a DHCP change on the same adapter,
+/// which an interface index cannot.
+fn peer_routes_via_listener(peer: SocketAddr, listener: &ListenerInterface) -> bool {
+    #[cfg(windows)]
+    if !best_interface_is(peer, listener.index) {
+        return false;
+    }
+    let Ok(route) = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)) else {
+        return false;
+    };
+    // Connecting a UDP socket sends nothing; it only selects the route.
+    route.connect(peer).is_ok()
+        && route
+            .local_addr()
+            .is_ok_and(|address| address.ip() == IpAddr::V4(listener.local))
+}
+
+#[cfg(windows)]
+fn best_interface_is(peer: SocketAddr, index: u32) -> bool {
+    let SocketAddr::V4(v4) = peer else {
+        return false;
+    };
+    let mut dest: SOCKADDR_IN = unsafe { std::mem::zeroed() };
+    dest.sin_family = AF_INET;
+    dest.sin_port = v4.port().to_be();
+    dest.sin_addr.S_un.S_addr = u32::from_ne_bytes(v4.ip().octets());
+    let mut best_index = 0_u32;
+    let status = unsafe { GetBestInterfaceEx((&raw const dest).cast::<SOCKADDR>(), &mut best_index) };
+    status == 0 && best_index == index
+}
+
 fn wifi_binding(peer: SocketAddr) -> Result<NetworkBinding, SecureHostError> {
     let IpAddr::V4(peer_ip) = peer.ip() else {
         return Err(SecureHostError::Interface(
@@ -1577,12 +2359,11 @@ fn wifi_binding(peer: SocketAddr) -> Result<NetworkBinding, SecureHostError> {
         let IfAddr::V4(ref address) = interface.addr else {
             continue;
         };
-        let name = interface.name.to_ascii_lowercase();
         if address.ip != local
             || !interface.is_oper_up()
             || interface.is_loopback()
             || interface.is_p2p()
-            || rejected_local_interface(&name)
+            || rejected_local_interface(&interface.name.to_ascii_lowercase())
         {
             continue;
         }
@@ -1778,6 +2559,18 @@ fn is_timeout(error: &io::Error) -> bool {
     )
 }
 
+/// Whether a receive failed only because the datagram exceeded the buffer.
+/// Windows reports this after discarding the datagram.
+fn is_message_too_long(error: &io::Error) -> bool {
+    #[cfg(windows)]
+    let code = Some(WSAEMSGSIZE);
+    #[cfg(target_os = "linux")]
+    let code = Some(libc::EMSGSIZE);
+    #[cfg(not(any(windows, target_os = "linux")))]
+    let code = None;
+    code.is_some() && error.raw_os_error() == code
+}
+
 fn duration_nanos(duration: Duration) -> u64 {
     duration.as_nanos().min(u128::from(u64::MAX)) as u64
 }
@@ -1853,6 +2646,7 @@ mod tests {
             .expect("Windows IPv4 loopback interface");
         let listener = ListenerInterface {
             local: Ipv4Addr::LOCALHOST,
+            netmask: Ipv4Addr::new(255, 0, 0, 0),
             index: interface.index.unwrap(),
             name: interface.name,
         };
@@ -2115,6 +2909,89 @@ mod tests {
         .unwrap();
         assert_eq!(result, Some(()));
         assert!(persisted);
+    }
+
+    #[test]
+    fn fast_peer_route_rejects_foreign_subnet_and_missing_usb_tether() {
+        let listener = ListenerInterface {
+            local: Ipv4Addr::new(192, 168, 1, 8),
+            netmask: Ipv4Addr::new(255, 255, 255, 0),
+            index: 19,
+            name: "ethernet".to_owned(),
+        };
+        // Public IP and different subnet must always decline fast-path binding.
+        assert!(
+            NetworkBinding::for_peer_fast(
+                SocketAddr::from(([8, 8, 8, 8], 42825)),
+                TransportKind::Wifi,
+                &listener,
+                None,
+            )
+            .is_none()
+        );
+        assert!(
+            NetworkBinding::for_peer_fast(
+                SocketAddr::from(([192, 168, 2, 10], 42825)),
+                TransportKind::Wifi,
+                &listener,
+                None,
+            )
+            .is_none()
+        );
+        // USB without a cached tether identity must fall back to full classification.
+        assert!(
+            NetworkBinding::for_peer_fast(
+                SocketAddr::from(([192, 168, 1, 10], 42825)),
+                TransportKind::Usb,
+                &listener,
+                None,
+            )
+            .is_none()
+        );
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn peer_route_requires_the_listener_address_not_just_its_interface() {
+        let interface = get_if_addrs()
+            .unwrap()
+            .into_iter()
+            .find(|interface| interface.ip() == Ipv4Addr::LOCALHOST && interface.index.is_some())
+            .expect("IPv4 loopback interface");
+        let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let peer = peer.local_addr().unwrap();
+        let mut listener = ListenerInterface {
+            local: Ipv4Addr::LOCALHOST,
+            netmask: Ipv4Addr::new(255, 0, 0, 0),
+            index: interface.index.unwrap(),
+            name: interface.name,
+        };
+        assert!(peer_routes_via_listener(peer, &listener));
+        // The adapter kept its index but no longer sends from this address.
+        listener.local = Ipv4Addr::new(127, 0, 0, 2);
+        assert!(!peer_routes_via_listener(peer, &listener));
+    }
+
+    #[test]
+    fn stale_listener_is_fully_reselected_before_it_is_trusted() {
+        // No adapter can match this listener, so full selection must refuse it.
+        let listener = ListenerInterface {
+            local: Ipv4Addr::new(192, 0, 2, 1),
+            netmask: Ipv4Addr::new(255, 255, 255, 0),
+            index: u32::MAX,
+            name: "removed".to_owned(),
+        };
+        let mut tether = None;
+        let mut validation = ValidationClock::new();
+        refresh_listener(TransportKind::Wifi, &listener, &validation, &mut tether).unwrap();
+        validation.age(INTERFACE_REVALIDATE);
+        assert!(
+            refresh_listener(TransportKind::Wifi, &listener, &validation, &mut tether).is_err()
+        );
+        assert!(
+            validation.is_stale(),
+            "a failed check must not refresh the clock"
+        );
     }
 
     #[test]

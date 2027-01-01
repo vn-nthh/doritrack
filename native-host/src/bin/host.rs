@@ -10,7 +10,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use holodori_native_host::input::{
-    InputSink, cancel_with_deadline, commit_ready, receive_ordered, service_deferred,
+    InputSink, cancel_with_deadline, receive_and_commit_ordered, service_deferred,
 };
 use holodori_native_host::keyboard::KeyboardSink;
 use holodori_native_host::metrics::{HostMetrics, log_directory};
@@ -22,7 +22,7 @@ use holodori_native_host::protocol::{
 };
 use holodori_native_host::secure::{PROTOCOL_VERSION, TransportKind};
 use holodori_native_host::secure_host::{
-    PairCommand, PairEvent, SecureHostError, accept_remembered, pair, serve_gameplay,
+    PairCommand, PairEvent, RememberedAcceptor, SecureHostError, pair, serve_gameplay,
     session_parameters,
 };
 use holodori_native_host::tether::TetherBinding;
@@ -67,29 +67,70 @@ impl HostPhase {
     }
 }
 
+enum StatusMessage {
+    Phase(HostPhase),
+    Line(String),
+}
+
+/// Writes launcher-facing stdout from one background thread. While a reporter
+/// is alive every stdout line must go through it, or lines can overtake each
+/// other. Dropping it returns once everything queued has been written.
 struct StatusReporter {
     phase: AtomicU8,
-    sender: Sender<HostPhase>,
+    sender: Option<Sender<StatusMessage>>,
+    worker: Option<thread::JoinHandle<()>>,
 }
 
 impl StatusReporter {
     fn start() -> Self {
-        let phase = AtomicU8::new(HostPhase::Waiting as u8);
-        let (sender, receiver) = channel::<HostPhase>();
-        thread::spawn(move || {
-            while let Ok(current) = receiver.recv() {
-                println!("{}", current.token());
-                let _ = io::stdout().flush();
+        Self::with_output(io::stdout())
+    }
+
+    fn with_output(mut output: impl Write + Send + 'static) -> Self {
+        let (sender, receiver) = channel::<StatusMessage>();
+        let worker = thread::spawn(move || {
+            platform::lower_background_priority();
+            for message in receiver {
+                // The launcher may already have closed the pipe.
+                let _ = match message {
+                    StatusMessage::Phase(current) => writeln!(output, "{}", current.token()),
+                    StatusMessage::Line(line) => writeln!(output, "{line}"),
+                };
+                let _ = output.flush();
             }
         });
-        let reporter = Self { phase, sender };
-        let _ = reporter.sender.send(HostPhase::Waiting);
+        let reporter = Self {
+            phase: AtomicU8::new(HostPhase::Waiting as u8),
+            sender: Some(sender),
+            worker: Some(worker),
+        };
+        reporter.send(StatusMessage::Phase(HostPhase::Waiting));
         reporter
+    }
+
+    fn send(&self, message: StatusMessage) {
+        if let Some(sender) = &self.sender {
+            let _ = sender.send(message);
+        }
     }
 
     fn publish(&self, phase: HostPhase) {
         if self.phase.swap(phase as u8, Ordering::AcqRel) != phase as u8 {
-            let _ = self.sender.send(phase);
+            self.send(StatusMessage::Phase(phase));
+        }
+    }
+
+    fn println(&self, line: String) {
+        self.send(StatusMessage::Line(line));
+    }
+}
+
+impl Drop for StatusReporter {
+    fn drop(&mut self) {
+        // Closing the channel ends the worker after it drains the queue.
+        drop(self.sender.take());
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
         }
     }
 }
@@ -118,7 +159,8 @@ struct Options {
     repress_gap: Option<Duration>,
 }
 
-struct ControlState {
+struct ControlState<'a> {
+    status: &'a StatusReporter,
     hello_session: Option<u64>,
     last_ack: Option<u64>,
     lane_count: u8,
@@ -250,7 +292,9 @@ fn run() -> Result<(), Box<dyn Error>> {
     let lane_count = sink.lane_count(&options);
     let udp = UdpHost::bind(options.udp_port)?;
     let mut metrics = HostMetrics::new(options.metrics, options.warning_budget_ms, 4);
-    metrics.configure("legacy-usb", platform::diagnostic_environment());
+    if metrics.enabled() {
+        metrics.configure("legacy-usb", platform::diagnostic_environment());
+    }
     #[cfg(windows)]
     let mut tether_policy =
         if options.local_only_tether {
@@ -264,7 +308,6 @@ fn run() -> Result<(), Box<dyn Error>> {
     // Keep this available even when the user turns report writing off so the
     // UI never has to terminate the process and risk held input.
     install_exit_command_thread()?;
-    let status = StatusReporter::start();
 
     println!("Holodori native host - USB tethering/RNDIS + UDP protocol v4");
     println!(
@@ -278,6 +321,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     );
     println!("Press Q then Enter to stop gracefully.");
     io::stdout().flush()?;
+    let status = StatusReporter::start();
 
     let mut ordered = OrderedFrames::new();
     let mut parser = FrameParser::default();
@@ -301,10 +345,10 @@ fn run() -> Result<(), Box<dyn Error>> {
                 }
             }
         }
-        println!(
+        status.println(format!(
             "waiting for USB-tethered phone on UDP port {}...",
             udp.port()
-        );
+        ));
         // Keep graceful Q/Ctrl+C shutdown bounded even while no phone is
         // present. The outer loop retries, so a one-second discovery slice is
         // sufficient without making exit wait for the old 15-second timeout.
@@ -349,8 +393,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             continue;
         }
         status.publish(HostPhase::Connected);
-        println!("UDP link ready from {}", connection.peer());
-        io::stdout().flush()?;
+        status.println(format!("UDP link ready from {}", connection.peer()));
         parser.begin_connection();
         metrics.begin_connection();
         if let Err(error) = serve_connection(
@@ -360,6 +403,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             &mut sink,
             &mut metrics,
             lane_count,
+            &status,
         ) {
             if SHUTDOWN_REQUESTED.load(Ordering::Relaxed) {
                 break;
@@ -390,12 +434,14 @@ fn run() -> Result<(), Box<dyn Error>> {
         parser.discarded_bytes,
         parser.connection_discarded_bytes,
     );
-    let report_result = write_metrics_report(&mut metrics, options.metrics_file.as_deref());
+    let report_result =
+        write_metrics_report(&mut metrics, options.metrics_file.as_deref(), &status);
     release_result?;
     #[cfg(windows)]
     if let Some(policy) = tether_policy.as_mut() {
         policy.restore()?;
     }
+    drop(status);
     SHUTDOWN_COMPLETE.store(true, Ordering::Release);
     report_result.map_err(Into::into)
 }
@@ -407,16 +453,15 @@ fn run_pairing_mode(options: &Options) -> Result<(), Box<dyn Error>> {
     let commands = install_pair_command_thread()?;
     let status = StatusReporter::start();
     status.publish(HostPhase::Pairing);
-    println!(
+    status.println(format!(
         "Holodori native host - protocol v6 pairing over {}",
         transport.label()
-    );
-    println!("HPT_PAIR WINDOW 60");
-    io::stdout().flush()?;
+    ));
+    status.println("HPT_PAIR WINDOW 60".to_owned());
     let result = pair(transport, options.udp_port, &commands, |event| {
-        match event {
-            PairEvent::Waiting => println!("HPT_PAIR WAITING"),
-            PairEvent::Pattern(pattern) => println!(
+        status.println(match event {
+            PairEvent::Waiting => "HPT_PAIR WAITING".to_owned(),
+            PairEvent::Pattern(pattern) => format!(
                 "HPT_PAIR PATTERN {}",
                 pattern
                     .iter()
@@ -424,11 +469,10 @@ fn run_pairing_mode(options: &Options) -> Result<(), Box<dyn Error>> {
                     .collect::<Vec<_>>()
                     .join(",")
             ),
-            PairEvent::RemoteConfirmed => println!("HPT_PAIR CONFIRMED"),
-            PairEvent::Quality(summary) => println!("HPT_QUALITY {summary}"),
-            PairEvent::Complete => println!("HPT_PAIR COMPLETE"),
-        }
-        let _ = io::stdout().flush();
+            PairEvent::RemoteConfirmed => "HPT_PAIR CONFIRMED".to_owned(),
+            PairEvent::Quality(summary) => format!("HPT_QUALITY {summary}"),
+            PairEvent::Complete => "HPT_PAIR COMPLETE".to_owned(),
+        });
     });
     match result {
         Ok(()) => Ok(()),
@@ -448,7 +492,9 @@ fn run_secure_controller(options: &Options) -> Result<(), Box<dyn Error>> {
     let lane_count = sink.lane_count(options);
     let mut metrics =
         HostMetrics::new(options.metrics, options.warning_budget_ms, PROTOCOL_VERSION);
-    metrics.configure(transport.label(), platform::diagnostic_environment());
+    if metrics.enabled() {
+        metrics.configure(transport.label(), platform::diagnostic_environment());
+    }
     #[cfg(windows)]
     let mut tether_policy =
         if options.local_only_tether {
@@ -459,7 +505,6 @@ fn run_secure_controller(options: &Options) -> Result<(), Box<dyn Error>> {
             None
         };
     install_exit_command_thread()?;
-    let status = StatusReporter::start();
     println!(
         "Holodori native host - authenticated UDP protocol v6 over {}",
         transport.label()
@@ -470,7 +515,15 @@ fn run_secure_controller(options: &Options) -> Result<(), Box<dyn Error>> {
     );
     println!("Press Q then Enter to stop gracefully.");
     io::stdout().flush()?;
+    let status = StatusReporter::start();
 
+    let mut acceptor = match RememberedAcceptor::load(transport, options.udp_port) {
+        Ok(acceptor) => acceptor,
+        Err(SecureHostError::NotPaired) => {
+            return Err("no paired phone; use Pair before Start".into());
+        }
+        Err(error) => return Err(error.into()),
+    };
     let mut ordered = OrderedFrames::new();
     while !SHUTDOWN_REQUESTED.load(Ordering::Relaxed) {
         #[cfg(windows)]
@@ -491,7 +544,7 @@ fn run_secure_controller(options: &Options) -> Result<(), Box<dyn Error>> {
         }
         status.publish(HostPhase::Waiting);
         let deadline = Instant::now() + Duration::from_secs(1);
-        let pending = match accept_remembered(transport, options.udp_port, deadline) {
+        let pending = match acceptor.accept(deadline) {
             Ok(pending) => pending,
             Err(SecureHostError::TimedOut(_)) => continue,
             Err(SecureHostError::NotPaired) => {
@@ -507,6 +560,8 @@ fn run_secure_controller(options: &Options) -> Result<(), Box<dyn Error>> {
         // the phone, so a path refused here must never see one.
         verify_local_only_routes(pending.tether_binding(), options.local_only_tether)?;
         #[cfg(windows)]
+        let mut route_policy_applied = false;
+        #[cfg(windows)]
         if let Some(policy) = tether_policy.as_mut() {
             let binding = pending
                 .tether_binding()
@@ -520,8 +575,14 @@ fn run_secure_controller(options: &Options) -> Result<(), Box<dyn Error>> {
                         administrator_hint(&error)
                     )
                 })?;
+            route_policy_applied = true;
         }
-        if let Err(error) = pending.revalidate_interface() {
+        // Only revalidate immediately when local-only tether route mutation ran
+        // between discovery and IK2; otherwise `accept()` just vetted the route.
+        #[cfg(windows)]
+        if route_policy_applied
+            && let Err(error) = pending.revalidate_interface()
+        {
             status.publish(HostPhase::Recovering);
             eprintln!(
                 "selected interface changed after authentication: {error}; retrying fresh IK"
@@ -538,13 +599,12 @@ fn run_secure_controller(options: &Options) -> Result<(), Box<dyn Error>> {
             }
         };
         metrics.begin_connection();
-        status.publish(HostPhase::Connected);
-        println!(
+        status.println(format!(
             "Authenticated v6 link ready from {} (connection {:016x})",
             connection.peer(),
             connection.connection_id()
-        );
-        io::stdout().flush()?;
+        ));
+        status.publish(HostPhase::Connected);
         if let Err(error) = serve_gameplay(
             &mut connection,
             &mut ordered,
@@ -558,14 +618,25 @@ fn run_secure_controller(options: &Options) -> Result<(), Box<dyn Error>> {
             }
             status.publish(HostPhase::Recovering);
             ordered.require_fresh_session();
-            if let Err(release_error) = cancel_sink_with_deadline(&mut sink, &mut metrics) {
-                eprintln!(
-                    "authenticated link interrupted: {error}; input release is still pending: {release_error}"
-                );
+            // `serve_gameplay` already released active input on exit; only retry
+            // here if the sink still reports active state.
+            if sink.has_active_input() {
+                if let Err(release_error) = cancel_sink_with_deadline(&mut sink, &mut metrics) {
+                    eprintln!(
+                        "authenticated link interrupted: {error}; input release is still pending: {release_error}"
+                    );
+                } else {
+                    eprintln!(
+                        "authenticated link interrupted: {error}; released input and require fresh IK"
+                    );
+                }
             } else {
                 eprintln!(
                     "authenticated link interrupted: {error}; released input and require fresh IK"
                 );
+            }
+            if should_reuse_listener(&error) {
+                acceptor.return_listener(connection);
             }
         }
     }
@@ -573,13 +644,33 @@ fn run_secure_controller(options: &Options) -> Result<(), Box<dyn Error>> {
     status.publish(HostPhase::Stopping);
     let release_result = cancel_sink_with_deadline(&mut sink, &mut metrics);
     metrics.set_parser_counters(0, 0, 0);
-    let report_result = write_metrics_report(&mut metrics, options.metrics_file.as_deref());
+    let report_result =
+        write_metrics_report(&mut metrics, options.metrics_file.as_deref(), &status);
     release_result?;
     #[cfg(windows)]
     if let Some(policy) = tether_policy.as_mut() {
         policy.restore()?;
     }
     report_result.map_err(Into::into)
+}
+
+fn should_reuse_listener(error: &SecureHostError) -> bool {
+    match error {
+        SecureHostError::Io(io_error) => matches!(
+            io_error.kind(),
+            io::ErrorKind::TimedOut
+                | io::ErrorKind::ConnectionAborted
+                | io::ErrorKind::InvalidData
+        ),
+        SecureHostError::Wire(_)
+        | SecureHostError::Authentication(_)
+        | SecureHostError::TimedOut(_) => true,
+        SecureHostError::Interface(_)
+        | SecureHostError::Noise(_)
+        | SecureHostError::Credentials(_)
+        | SecureHostError::NotPaired
+        | SecureHostError::Cancelled => false,
+    }
 }
 
 fn install_pair_command_thread() -> io::Result<Receiver<PairCommand>> {
@@ -715,7 +806,11 @@ fn install_exit_command_thread() -> io::Result<()> {
 }
 
 /// Write the stop-time report, if enabled, to the explicit or default path.
-fn write_metrics_report(metrics: &mut HostMetrics, file: Option<&Path>) -> io::Result<()> {
+fn write_metrics_report(
+    metrics: &mut HostMetrics,
+    file: Option<&Path>,
+    status: &StatusReporter,
+) -> io::Result<()> {
     if !metrics.enabled() {
         return Ok(());
     }
@@ -730,8 +825,7 @@ fn write_metrics_report(metrics: &mut HostMetrics, file: Option<&Path>) -> io::R
         }
     };
     metrics.write_report(&path)?;
-    println!("Metrics written to {}", path.display());
-    let _ = io::stdout().flush();
+    status.println(format!("Metrics written to {}", path.display()));
     Ok(())
 }
 
@@ -742,9 +836,11 @@ fn serve_connection(
     sink: &mut Sink,
     metrics: &mut HostMetrics,
     lane_count: u8,
+    status: &StatusReporter,
 ) -> Result<(), Box<dyn Error>> {
     let mut read_buffer = [0_u8; 4096];
     let mut control = ControlState {
+        status,
         hello_session: None,
         last_ack: None,
         lane_count,
@@ -832,7 +928,7 @@ fn process_decoded_frame(
     ordered: &mut OrderedFrames,
     sink: &mut Sink,
     metrics: &mut HostMetrics,
-    control_state: &mut ControlState,
+    control_state: &mut ControlState<'_>,
     arrival: Instant,
 ) -> Result<(), Box<dyn Error>> {
     let frame = match decoded {
@@ -846,9 +942,7 @@ fn process_decoded_frame(
     };
     connection.note_valid_peer_activity();
     let incoming_session = frame.session_id;
-    receive_ordered(ordered, metrics, frame, arrival);
-
-    if commit_ready(ordered, sink, metrics, &SHUTDOWN_REQUESTED)? {
+    if receive_and_commit_ordered(ordered, sink, metrics, &frame, arrival, &SHUTDOWN_REQUESTED)? {
         control_state.last_committed_frame = Instant::now();
     }
 
@@ -886,10 +980,9 @@ fn process_decoded_frame(
     connection.write(&control, 4)?;
     metrics.observe_ack_write(ack_started.elapsed());
     if control_type == CONTROL_HELLO {
-        println!(
+        control_state.status.println(format!(
             "Lossless stream ready (session {session_id:016x}, acknowledged={acknowledged:?})"
-        );
-        io::stdout().flush()?;
+        ));
     }
     Ok(())
 }
@@ -1109,8 +1202,46 @@ fn default_mode() -> Mode {
 
 #[cfg(test)]
 mod tests {
-    use super::{HostPhase, IDLE_PEER_SILENCE_TIMEOUT, idle_peer_timed_out};
+    use super::{HostPhase, IDLE_PEER_SILENCE_TIMEOUT, StatusReporter, idle_peer_timed_out};
+    use std::io::{self, Write};
+    use std::sync::{Arc, Mutex};
+    use std::thread;
     use std::time::Duration;
+
+    /// A launcher pipe that is slower than the host's messages.
+    struct SlowPipe(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for SlowPipe {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            thread::sleep(Duration::from_millis(5));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn dropping_the_status_reporter_drains_every_line_in_order() {
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let status = StatusReporter::with_output(SlowPipe(Arc::clone(&written)));
+        let mut expected = vec!["HPT_STATUS WAITING".to_owned()];
+        status.publish(HostPhase::Pairing);
+        expected.push("HPT_STATUS PAIRING".to_owned());
+        for step in 0..10 {
+            status.println(format!("HPT_PAIR {step}"));
+            expected.push(format!("HPT_PAIR {step}"));
+        }
+        // Repeating the current phase stays silent.
+        status.publish(HostPhase::Pairing);
+        status.publish(HostPhase::Stopping);
+        expected.push("HPT_STATUS STOPPING".to_owned());
+        drop(status);
+        let written = String::from_utf8(written.lock().unwrap().clone()).unwrap();
+        assert_eq!(written.lines().collect::<Vec<_>>(), expected);
+    }
 
     #[test]
     fn status_tokens_are_stable() {

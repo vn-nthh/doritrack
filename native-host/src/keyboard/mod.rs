@@ -14,25 +14,87 @@ mod linux;
 #[cfg(target_os = "linux")]
 use linux::KeySink;
 
-const POINTER_ID_COUNT: usize = u8::MAX as usize + 1;
+// A single snapshot can replace all `MAX_CONTACTS` active pointers with new
+// IDs before the omitted contacts are released, so hold up to twice as many.
+const MAX_TRACKED_POINTERS: usize = MAX_CONTACTS * 2;
 
 // Every contact can traverse every lane, followed by releases for omitted contacts.
 fn max_key_changes(lanes: usize) -> usize {
     MAX_CONTACTS * (2 * lanes + 1)
 }
 
+#[derive(Clone, Copy, Default)]
+struct ActivePointer {
+    pointer_id: u8,
+    lane: u8,
+}
+
 #[derive(Clone)]
 struct KeyboardState {
-    pointer_lanes: [Option<usize>; POINTER_ID_COUNT],
+    /// Sorted by `pointer_id` so release ordering matches ascending pointer IDs.
+    active: [ActivePointer; MAX_TRACKED_POINTERS],
+    active_len: usize,
     lane_holds: Vec<u16>,
 }
 
 impl KeyboardState {
     fn new(lanes: usize) -> Self {
         Self {
-            pointer_lanes: [None; POINTER_ID_COUNT],
+            active: [ActivePointer::default(); MAX_TRACKED_POINTERS],
+            active_len: 0,
             lane_holds: vec![0; lanes],
         }
+    }
+
+    fn copy_from(&mut self, other: &Self) {
+        self.active[..other.active_len].copy_from_slice(&other.active[..other.active_len]);
+        self.active_len = other.active_len;
+        self.lane_holds.copy_from_slice(&other.lane_holds);
+    }
+
+    fn clear(&mut self) {
+        self.active_len = 0;
+        self.lane_holds.fill(0);
+    }
+
+    fn position(&self, pointer_id: u8) -> Result<usize, usize> {
+        let active = &self.active[..self.active_len];
+        for (index, entry) in active.iter().enumerate() {
+            if entry.pointer_id == pointer_id {
+                return Ok(index);
+            }
+            if entry.pointer_id > pointer_id {
+                return Err(index);
+            }
+        }
+        Err(self.active_len)
+    }
+
+    fn pointer_lane(&self, pointer_id: u8) -> Option<usize> {
+        self.position(pointer_id)
+            .ok()
+            .map(|index| usize::from(self.active[index].lane))
+    }
+
+    fn set_pointer_lane(&mut self, pointer_id: u8, lane: usize) {
+        let lane = u8::try_from(lane).expect("lane count fits in u8");
+        match self.position(pointer_id) {
+            Ok(index) => self.active[index].lane = lane,
+            Err(index) => {
+                debug_assert!(self.active_len < MAX_TRACKED_POINTERS);
+                self.active.copy_within(index..self.active_len, index + 1);
+                self.active[index] = ActivePointer { pointer_id, lane };
+                self.active_len += 1;
+            }
+        }
+    }
+
+    fn take_pointer_lane(&mut self, pointer_id: u8) -> Option<usize> {
+        let index = self.position(pointer_id).ok()?;
+        let lane = usize::from(self.active[index].lane);
+        self.active.copy_within(index + 1..self.active_len, index);
+        self.active_len -= 1;
+        Some(lane)
     }
 }
 
@@ -275,10 +337,10 @@ pub struct KeyboardSink {
 
 impl KeyboardSink {
     pub fn new(keys: &[String]) -> io::Result<Self> {
-        if keys.is_empty() {
+        if keys.is_empty() || keys.len() > u8::MAX as usize {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "at least one lane key is required",
+                "between 1 and 255 lane keys are required",
             ));
         }
         validate_lane_keys(keys)?;
@@ -318,12 +380,24 @@ impl KeyboardSink {
     }
 
     pub fn accept(&mut self, frame: &TouchFrame) -> io::Result<()> {
-        self.accept_at(frame, Instant::now(), KeySink::submit)
+        let now = self.spacer.as_ref().map(|_| Instant::now());
+        self.accept_at(frame, now, KeySink::submit)
     }
 
     /// Submits deferred re-press edges that are now due.
     pub fn service(&mut self) -> io::Result<()> {
-        self.service_at(Instant::now(), KeySink::submit)
+        let Some(spacer) = self.spacer.as_mut() else {
+            return Ok(());
+        };
+        if spacer.queue.is_empty() {
+            return Ok(());
+        }
+        spacer.flush(
+            Instant::now(),
+            &mut self.sink,
+            &mut self.pressed,
+            &mut KeySink::submit,
+        )
     }
 
     /// The earliest instant `service` has deferred work, if any.
@@ -340,16 +414,22 @@ impl KeyboardSink {
 
     #[cfg(test)]
     pub(crate) fn cancel_recorded(&mut self) -> io::Result<()> {
-        self.release_all_with(Instant::now(), KeySink::submit_recorded)
+        let now = self.spacer.as_ref().map(|_| Instant::now());
+        self.release_all_with(now, KeySink::submit_recorded)
     }
 
-    fn service_at<F>(&mut self, now: Instant, mut submit: F) -> io::Result<()>
+    fn service_at<F>(&mut self, now: Option<Instant>, mut submit: F) -> io::Result<()>
     where
         F: FnMut(&mut KeySink, &[KeyChange]) -> io::Result<usize>,
     {
         match self.spacer.as_mut() {
-            Some(spacer) => spacer.flush(now, &mut self.sink, &mut self.pressed, &mut submit),
-            None => Ok(()),
+            Some(spacer) if !spacer.queue.is_empty() => spacer.flush(
+                now.expect("timestamp provided when spacer is active"),
+                &mut self.sink,
+                &mut self.pressed,
+                &mut submit,
+            ),
+            _ => Ok(()),
         }
     }
 
@@ -358,10 +438,16 @@ impl KeyboardSink {
     where
         F: FnMut(&mut KeySink, &[KeyChange]) -> io::Result<usize>,
     {
-        self.accept_at(frame, Instant::now(), submit)
+        let now = self.spacer.as_ref().map(|_| Instant::now());
+        self.accept_at(frame, now, submit)
     }
 
-    fn accept_at<F>(&mut self, frame: &TouchFrame, now: Instant, mut submit: F) -> io::Result<()>
+    fn accept_at<F>(
+        &mut self,
+        frame: &TouchFrame,
+        now: Option<Instant>,
+        mut submit: F,
+    ) -> io::Result<()>
     where
         F: FnMut(&mut KeySink, &[KeyChange]) -> io::Result<usize>,
     {
@@ -401,6 +487,7 @@ impl KeyboardSink {
         }
 
         if let Some(spacer) = self.spacer.as_mut() {
+            let now = now.expect("timestamp provided when spacer is active");
             // The spacer owns OS submission: queue the planned changes once,
             // then emit whatever is due. A partial emission returns an error
             // with this frame still pending; the retry's flush finishes it.
@@ -451,10 +538,11 @@ impl KeyboardSink {
 
     pub fn release_all(&mut self) -> io::Result<()> {
         self.sink.discard_pending()?;
-        self.release_all_with(Instant::now(), KeySink::submit)
+        let now = self.spacer.as_ref().map(|_| Instant::now());
+        self.release_all_with(now, KeySink::submit)
     }
 
-    fn release_all_with<F>(&mut self, now: Instant, mut submit: F) -> io::Result<()>
+    fn release_all_with<F>(&mut self, now: Option<Instant>, mut submit: F) -> io::Result<()>
     where
         F: FnMut(&mut KeySink, &[KeyChange]) -> io::Result<usize>,
     {
@@ -476,8 +564,7 @@ impl KeyboardSink {
             }
         }
         if pending.changes.is_empty() {
-            self.state.pointer_lanes.fill(None);
-            self.state.lane_holds.fill(0);
+            self.state.clear();
             return Ok(());
         }
 
@@ -494,15 +581,17 @@ impl KeyboardSink {
         for change in pending.changes.iter().take(accepted) {
             self.pressed[change.lane] = false;
             if let Some(spacer) = self.spacer.as_mut() {
-                spacer.note_release(change.lane, now);
+                spacer.note_release(
+                    change.lane,
+                    now.expect("timestamp provided when spacer is active"),
+                );
             }
         }
         if accepted != pending.changes.len() {
             return Err(incomplete_submission_error(accepted, pending.changes.len()));
         }
 
-        self.state.pointer_lanes.fill(None);
-        self.state.lane_holds.fill(0);
+        self.state.clear();
         Ok(())
     }
 
@@ -582,8 +671,7 @@ fn plan_into(
     next: &mut KeyboardState,
     changes: &mut Vec<KeyChange>,
 ) {
-    next.pointer_lanes.copy_from_slice(&state.pointer_lanes);
-    next.lane_holds.copy_from_slice(&state.lane_holds);
+    next.copy_from(state);
     changes.clear();
 
     // Android's action pointer must be applied first, but sorting a copied
@@ -602,15 +690,17 @@ fn plan_into(
         }
     }
 
-    let mut present = [false; POINTER_ID_COUNT];
+    let mut present = [0_u64; 4];
     for contact in &frame.contacts {
-        present[usize::from(contact.pointer_id)] = true;
+        let id = contact.pointer_id;
+        present[(id >> 6) as usize] |= 1_u64 << (id & 63);
     }
-    let mut missing = [0_u8; POINTER_ID_COUNT];
+    let mut missing = [0_u8; MAX_CONTACTS];
     let mut missing_len = 0;
-    for (pointer_id, lane) in next.pointer_lanes.iter().enumerate() {
-        if lane.is_some() && !present[pointer_id] {
-            missing[missing_len] = pointer_id as u8;
+    for entry in &next.active[..next.active_len] {
+        let id = entry.pointer_id;
+        if present[(id >> 6) as usize] & (1_u64 << (id & 63)) == 0 {
+            missing[missing_len] = id;
             missing_len += 1;
         }
     }
@@ -627,28 +717,27 @@ fn plan_into(
     // lane. By default do not synthesize an UP: the existing hold must remain
     // asserted, so the press is a repeat key-down. Beta re-press spacing
     // instead releases and re-presses; the spacer delays that press.
-    for contact in &frame.contacts {
-        let pointer = usize::from(contact.pointer_id);
-        let new_press = frame.action == crate::protocol::ACTION_DOWN
-            && contact.pointer_id == frame.action_pointer_id;
-        if new_press
-            && state.pointer_lanes[pointer].is_none()
-            && let Some(lane) = next.pointer_lanes[pointer]
-            && state.lane_holds[lane] > 0
-        {
-            if split_repress {
-                changes.push(KeyChange {
-                    lane,
-                    down: false,
-                    touch: false,
-                });
-            }
+    if frame.action == crate::protocol::ACTION_DOWN
+        && let Some(contact) = frame
+            .contacts
+            .iter()
+            .find(|contact| contact.pointer_id == frame.action_pointer_id)
+        && state.pointer_lane(contact.pointer_id).is_none()
+        && let Some(lane) = next.pointer_lane(contact.pointer_id)
+        && state.lane_holds[lane] > 0
+    {
+        if split_repress {
             changes.push(KeyChange {
                 lane,
-                down: true,
-                touch: true,
+                down: false,
+                touch: false,
             });
         }
+        changes.push(KeyChange {
+            lane,
+            down: true,
+            touch: true,
+        });
     }
 }
 
@@ -675,10 +764,9 @@ fn move_pointer(
     state: &mut KeyboardState,
     changes: &mut Vec<KeyChange>,
 ) {
-    let pointer_index = usize::from(pointer_id);
-    let Some(mut current) = state.pointer_lanes[pointer_index] else {
+    let Some(mut current) = state.pointer_lane(pointer_id) else {
         acquire_lane(destination, true, state, changes);
-        state.pointer_lanes[pointer_index] = Some(destination);
+        state.set_pointer_lane(pointer_id, destination);
         return;
     };
     while current != destination {
@@ -692,11 +780,11 @@ fn move_pointer(
         release_lane(current, state, changes);
         current = next;
     }
-    state.pointer_lanes[pointer_index] = Some(destination);
+    state.set_pointer_lane(pointer_id, destination);
 }
 
 fn release_pointer(pointer_id: u8, state: &mut KeyboardState, changes: &mut Vec<KeyChange>) {
-    if let Some(lane) = state.pointer_lanes[usize::from(pointer_id)].take() {
+    if let Some(lane) = state.take_pointer_lane(pointer_id) {
         release_lane(lane, state, changes);
     }
 }
@@ -772,7 +860,7 @@ pub(crate) mod tests {
             vec![contact(0, CONTACT_FLAG_TIP, -0.5)],
         ));
         assert_changes(&left, &[(0, true)]);
-        assert_eq!(left_state.pointer_lanes[0], Some(0));
+        assert_eq!(left_state.pointer_lane(0), Some(0));
         assert_eq!(left_state.lane_holds, [1, 0, 0, 0]);
 
         let (right_state, right) = sink.plan(&frame(
@@ -783,7 +871,7 @@ pub(crate) mod tests {
             vec![contact(0, CONTACT_FLAG_TIP, 1.5)],
         ));
         assert_changes(&right, &[(3, true)]);
-        assert_eq!(right_state.pointer_lanes[0], Some(3));
+        assert_eq!(right_state.pointer_lane(0), Some(3));
         assert_eq!(right_state.lane_holds, [0, 0, 0, 1]);
     }
 
@@ -808,7 +896,7 @@ pub(crate) mod tests {
             vec![contact(0, CONTACT_FLAG_TIP, -0.25)],
         ));
         assert_changes(&outside, &[]);
-        assert_eq!(outside_state.pointer_lanes[0], Some(0));
+        assert_eq!(outside_state.pointer_lane(0), Some(0));
         assert_eq!(outside_state.lane_holds, [1, 0, 0, 0]);
 
         sink.state = outside_state.clone();
@@ -857,7 +945,7 @@ pub(crate) mod tests {
         ));
         assert_changes(&one, &[]);
         assert_eq!(active_pointer_count(&one_state), 1);
-        assert_eq!(one_state.pointer_lanes[1], Some(3));
+        assert_eq!(one_state.pointer_lane(1), Some(3));
         assert_eq!(one_state.lane_holds, [0, 0, 0, 1]);
         sink.state = one_state;
 
@@ -916,8 +1004,8 @@ pub(crate) mod tests {
         ));
 
         assert_changes(&changes, &[]);
-        assert_eq!(next.pointer_lanes[0], Some(1));
-        assert_eq!(next.pointer_lanes[1], Some(0));
+        assert_eq!(next.pointer_lane(0), Some(1));
+        assert_eq!(next.pointer_lane(1), Some(0));
         assert_eq!(next.lane_holds, [1, 1, 0, 0]);
     }
 
@@ -1204,7 +1292,7 @@ pub(crate) mod tests {
                 (2, false),
             ]]
         );
-        assert_eq!(sink.state.pointer_lanes[0], Some(3));
+        assert_eq!(sink.state.pointer_lane(0), Some(3));
         assert_eq!(sink.state.lane_holds, [0, 0, 0, 1]);
         assert_eq!(sink.pressed, [false, false, false, true]);
         assert!(sink.pending.sequence.is_none());
@@ -1245,7 +1333,7 @@ pub(crate) mod tests {
         );
         assert!(error.to_string().contains("accepted 2 of 6"));
         assert_eq!(sink.pending.applied, 2);
-        assert_eq!(sink.state.pointer_lanes[0], Some(0));
+        assert_eq!(sink.state.pointer_lane(0), Some(0));
         assert_eq!(sink.state.lane_holds, [1, 0, 0, 0]);
         assert_eq!(sink.pressed, [false, true, false, false]);
 
@@ -1279,7 +1367,7 @@ pub(crate) mod tests {
 
         assert_eq!(retry_calls, 1);
         assert_eq!(retry_batch, [(2, true), (1, false), (3, true), (2, false)]);
-        assert_eq!(sink.state.pointer_lanes[0], Some(3));
+        assert_eq!(sink.state.pointer_lane(0), Some(3));
         assert_eq!(sink.state.lane_holds, [0, 0, 0, 1]);
         assert_eq!(sink.pressed, [false, false, false, true]);
         assert!(sink.pending.sequence.is_none());
@@ -1292,7 +1380,7 @@ pub(crate) mod tests {
         let mut first_batch = Vec::new();
 
         let error = sink
-            .release_all_with(Instant::now(), |_, inputs: &[KeyChange]| {
+            .release_all_with(Some(Instant::now()), |_, inputs: &[KeyChange]| {
                 first_calls += 1;
                 first_batch = decode_inputs(inputs);
                 Ok(2)
@@ -1308,7 +1396,7 @@ pub(crate) mod tests {
 
         let mut retry_calls = 0;
         let mut retry_batch = Vec::new();
-        sink.release_all_with(Instant::now(), |_, inputs: &[KeyChange]| {
+        sink.release_all_with(Some(Instant::now()), |_, inputs: &[KeyChange]| {
             retry_calls += 1;
             retry_batch = decode_inputs(inputs);
             Ok(inputs.len())
@@ -1343,7 +1431,7 @@ pub(crate) mod tests {
         .unwrap();
 
         assert!(!submitted);
-        assert_eq!(sink.state.pointer_lanes[0], Some(0));
+        assert_eq!(sink.state.pointer_lane(0), Some(0));
         assert_eq!(sink.pressed, [true, false, false, false]);
     }
 
@@ -1361,7 +1449,7 @@ pub(crate) mod tests {
 
     fn step(sink: &mut KeyboardSink, at: Instant, frame: &TouchFrame) -> Vec<(usize, bool)> {
         let mut emitted = Vec::new();
-        sink.accept_at(frame, at, |_, changes| {
+        sink.accept_at(frame, Some(at), |_, changes| {
             emitted.extend(decode_inputs(changes));
             Ok(changes.len())
         })
@@ -1371,7 +1459,7 @@ pub(crate) mod tests {
 
     fn tick(sink: &mut KeyboardSink, at: Instant) -> Vec<(usize, bool)> {
         let mut emitted = Vec::new();
-        sink.service_at(at, |_, changes| {
+        sink.service_at(Some(at), |_, changes| {
             emitted.extend(decode_inputs(changes));
             Ok(changes.len())
         })
@@ -1650,7 +1738,7 @@ pub(crate) mod tests {
         );
 
         let error = sink
-            .service_at(us(32000), |_, changes| {
+            .service_at(Some(us(32000)), |_, changes| {
                 assert_changes(changes, &[(1, true), (0, false)]);
                 Ok(1)
             })
@@ -1680,7 +1768,7 @@ pub(crate) mod tests {
     fn held_sink(lanes: usize, pointers: &[(u8, usize)]) -> ManuallyDrop<KeyboardSink> {
         let mut sink = test_sink(lanes);
         for (pointer_id, lane) in pointers {
-            sink.state.pointer_lanes[usize::from(*pointer_id)] = Some(*lane);
+            sink.state.set_pointer_lane(*pointer_id, *lane);
             sink.state.lane_holds[*lane] += 1;
             sink.pressed[*lane] = true;
         }
@@ -1739,7 +1827,7 @@ pub(crate) mod tests {
     }
 
     fn active_pointer_count(state: &KeyboardState) -> usize {
-        state.pointer_lanes.iter().flatten().count()
+        state.active_len
     }
 
     fn decode_inputs(inputs: &[KeyChange]) -> Vec<(usize, bool)> {

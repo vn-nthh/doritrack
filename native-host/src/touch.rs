@@ -3,7 +3,7 @@ use std::ptr::null;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::{ERROR_NOT_READY, GetLastError, POINT, RECT};
+use windows_sys::Win32::Foundation::{ERROR_NOT_READY, GetLastError, HWND, POINT, RECT};
 use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
 use windows_sys::Win32::UI::Input::Pointer::{
     InitializeTouchInjection, InjectTouchInput, POINTER_FLAG_CANCELED, POINTER_FLAG_DOWN,
@@ -11,8 +11,8 @@ use windows_sys::Win32::UI::Input::Pointer::{
     POINTER_TOUCH_INFO, TOUCH_FEEDBACK_NONE,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, GetClientRect, PT_TOUCH, TOUCH_MASK_CONTACTAREA, TOUCH_MASK_ORIENTATION,
-    TOUCH_MASK_PRESSURE,
+    FindWindowW, GetClientRect, GetWindowTextW, IsWindow, PT_TOUCH, TOUCH_MASK_CONTACTAREA,
+    TOUCH_MASK_ORIENTATION, TOUCH_MASK_PRESSURE,
 };
 
 use crate::protocol::{
@@ -21,45 +21,75 @@ use crate::protocol::{
 
 pub const PROBE_WINDOW_TITLE: &str = "Holodori Touch Probe";
 
-const POINTER_ID_COUNT: usize = u8::MAX as usize + 1;
-
 #[derive(Clone, Debug)]
 pub struct TouchTarget {
     pub left: i32,
     pub top: i32,
     pub width: i32,
     pub height: i32,
+    hwnd: isize,
     window_title: Vec<u16>,
+    title_buffer: Vec<u16>,
 }
 
 impl TouchTarget {
     pub fn from_window_title(title: &str) -> io::Result<Self> {
+        let window_title = wide(title);
+        // Reserve one extra UTF-16 slot beyond the NUL-terminated target so a
+        // longer caption sharing the same prefix reads past `expected.len()`.
+        let title_buffer = vec![0_u16; window_title.len() + 1];
         let mut target = Self {
             left: 0,
             top: 0,
             width: 1,
             height: 1,
-            window_title: wide(title),
+            hwnd: 0,
+            window_title,
+            title_buffer,
         };
         target.refresh()?;
         Ok(target)
     }
 
+    fn matches_cached_window(&mut self) -> bool {
+        if self.hwnd == 0 {
+            return false;
+        }
+        let hwnd = self.hwnd as HWND;
+        if unsafe { IsWindow(hwnd) } == 0 {
+            return false;
+        }
+        let expected = &self.window_title[..self.window_title.len() - 1];
+        let length = unsafe {
+            GetWindowTextW(
+                hwnd,
+                self.title_buffer.as_mut_ptr(),
+                self.title_buffer.len() as i32,
+            )
+        };
+        length >= 0 && &self.title_buffer[..length as usize] == expected
+    }
+
     fn refresh(&mut self) -> io::Result<()> {
-        let hwnd = unsafe { FindWindowW(null(), self.window_title.as_ptr()) };
-        if hwnd.is_null() {
+        if !self.matches_cached_window() {
+            self.hwnd = unsafe { FindWindowW(null(), self.window_title.as_ptr()) } as isize;
+        }
+        if self.hwnd == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
                 "touch target window was closed",
             ));
         }
+        let hwnd = self.hwnd as HWND;
         let mut client = RECT::default();
         if unsafe { GetClientRect(hwnd, &mut client) } == 0 {
+            self.hwnd = 0;
             return Err(io::Error::last_os_error());
         }
 
         let mut origin = POINT { x: 0, y: 0 };
         if unsafe { ClientToScreen(hwnd, &mut origin) } == 0 {
+            self.hwnd = 0;
             return Err(io::Error::last_os_error());
         }
 
@@ -80,8 +110,9 @@ impl TouchTarget {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct ActiveContact {
+    pointer_id: u8,
     location: POINT,
     pressure: u32,
     radius: i32,
@@ -89,7 +120,7 @@ struct ActiveContact {
 
 pub struct TouchInjector {
     target: TouchTarget,
-    active: [Option<ActiveContact>; POINTER_ID_COUNT],
+    active: [ActiveContact; MAX_CONTACTS],
     active_count: usize,
     injection: Vec<POINTER_TOUCH_INFO>,
 }
@@ -101,7 +132,7 @@ impl TouchInjector {
         }
         Ok(Self {
             target,
-            active: [None; POINTER_ID_COUNT],
+            active: [ActiveContact::default(); MAX_CONTACTS],
             active_count: 0,
             injection: Vec::with_capacity(MAX_CONTACTS * 2),
         })
@@ -111,6 +142,12 @@ impl TouchInjector {
         self.active_count > 0
     }
 
+    fn find_active(&self, pointer_id: u8) -> Option<&ActiveContact> {
+        self.active[..self.active_count]
+            .iter()
+            .find(|entry| entry.pointer_id == pointer_id)
+    }
+
     pub fn accept(&mut self, frame: &TouchFrame) -> io::Result<()> {
         if frame.session_start() || frame.action == ACTION_CANCEL || !frame.locked() {
             return self.cancel_all();
@@ -118,7 +155,14 @@ impl TouchInjector {
         if frame.action == ACTION_HEARTBEAT && frame.contacts.is_empty() {
             // Protocol-v4 APKs before snapshot heartbeats sent an empty
             // keepalive. Preserve compatibility with those sessions.
-            fill_update_contacts(&self.active, &self.active, &mut self.injection);
+            self.injection.clear();
+            for entry in &self.active[..self.active_count] {
+                self.injection.push(to_touch_info(
+                    entry.pointer_id,
+                    *entry,
+                    POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT,
+                ));
+            }
             if self.injection.is_empty() {
                 return Ok(());
             }
@@ -128,38 +172,48 @@ impl TouchInjector {
         if self.active_count == 0 {
             self.target.refresh()?;
         }
-        let mut proposed = [None; POINTER_ID_COUNT];
-        let mut present = [false; POINTER_ID_COUNT];
-        for contact in &frame.contacts {
-            let index = usize::from(contact.pointer_id);
-            proposed[index] = Some(self.contact_state(contact));
-            present[index] = true;
+        let mut proposed = [ActiveContact::default(); MAX_CONTACTS];
+        let mut present = [0_u64; 4];
+        let count = frame.contacts.len();
+        for (index, contact) in frame.contacts.iter().enumerate() {
+            proposed[index] = self.contact_state(contact);
+            let id = contact.pointer_id;
+            present[(id >> 6) as usize] |= 1_u64 << (id & 63);
         }
 
         if frame.action == ACTION_UP
-            && let Some(previous) = self.active[usize::from(frame.action_pointer_id)]
-            && let Some(next) = proposed[usize::from(frame.action_pointer_id)]
+            && let Some(previous) = self.find_active(frame.action_pointer_id)
+            && let Some(next) = proposed[..count]
+                .iter()
+                .find(|entry| entry.pointer_id == frame.action_pointer_id)
             && (previous.location.x != next.location.x || previous.location.y != next.location.y)
         {
-            fill_update_contacts(&self.active, &proposed, &mut self.injection);
+            self.injection.clear();
+            for entry in &proposed[..count] {
+                if self.find_active(entry.pointer_id).is_some() {
+                    self.injection.push(to_touch_info(
+                        entry.pointer_id,
+                        *entry,
+                        POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT,
+                    ));
+                }
+            }
             inject_retry(&self.injection)?;
-            self.active = proposed;
-            self.active_count = self.active.iter().flatten().count();
+            self.active[..count].copy_from_slice(&proposed[..count]);
+            self.active_count = count;
         }
 
         self.injection.clear();
-        for (pointer_id, state) in self.active.iter().enumerate() {
-            if let Some(state) = state
-                && !present[pointer_id]
-            {
+        for entry in &self.active[..self.active_count] {
+            let id = entry.pointer_id;
+            if present[(id >> 6) as usize] & (1_u64 << (id & 63)) == 0 {
                 self.injection
-                    .push(to_touch_info(pointer_id as u8, *state, POINTER_FLAG_UP));
+                    .push(to_touch_info(id, *entry, POINTER_FLAG_UP));
             }
         }
-        for contact in &frame.contacts {
-            let state = proposed[usize::from(contact.pointer_id)].unwrap();
+        for (index, contact) in frame.contacts.iter().enumerate() {
             let Some(flags) = transition_flags(
-                self.active[usize::from(contact.pointer_id)].is_some(),
+                self.find_active(contact.pointer_id).is_some(),
                 contact.touching(),
             ) else {
                 // A host can restart after the original UP was accepted by the
@@ -167,18 +221,16 @@ impl TouchInjector {
                 continue;
             };
             self.injection
-                .push(to_touch_info(contact.pointer_id, state, flags));
+                .push(to_touch_info(contact.pointer_id, proposed[index], flags));
         }
 
         if !self.injection.is_empty() {
             inject_retry(&self.injection)?;
         }
-        self.active.fill(None);
         self.active_count = 0;
-        for contact in &frame.contacts {
+        for (index, contact) in frame.contacts.iter().enumerate() {
             if contact.touching() {
-                self.active[usize::from(contact.pointer_id)] =
-                    proposed[usize::from(contact.pointer_id)];
+                self.active[self.active_count] = proposed[index];
                 self.active_count += 1;
             }
         }
@@ -190,17 +242,14 @@ impl TouchInjector {
             return Ok(());
         }
         self.injection.clear();
-        for (pointer_id, state) in self.active.iter().enumerate() {
-            if let Some(state) = state {
-                self.injection.push(to_touch_info(
-                    pointer_id as u8,
-                    *state,
-                    POINTER_FLAG_UP | POINTER_FLAG_CANCELED,
-                ));
-            }
+        for entry in &self.active[..self.active_count] {
+            self.injection.push(to_touch_info(
+                entry.pointer_id,
+                *entry,
+                POINTER_FLAG_UP | POINTER_FLAG_CANCELED,
+            ));
         }
         inject_retry(&self.injection)?;
-        self.active.fill(None);
         self.active_count = 0;
         Ok(())
     }
@@ -214,28 +263,10 @@ impl TouchInjector {
             .round() as i32)
             .clamp(2, 32);
         ActiveContact {
+            pointer_id: contact.pointer_id,
             location,
             pressure,
             radius,
-        }
-    }
-}
-
-fn fill_update_contacts(
-    active: &[Option<ActiveContact>; POINTER_ID_COUNT],
-    proposed: &[Option<ActiveContact>; POINTER_ID_COUNT],
-    contacts: &mut Vec<POINTER_TOUCH_INFO>,
-) {
-    contacts.clear();
-    for (pointer_id, state) in proposed.iter().enumerate() {
-        if active[pointer_id].is_some()
-            && let Some(state) = state
-        {
-            contacts.push(to_touch_info(
-                pointer_id as u8,
-                *state,
-                POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT,
-            ));
         }
     }
 }

@@ -132,6 +132,20 @@ pub fn lower_diagnostic_priority() {
     }
 }
 
+/// Keeps periodic background housekeeping (such as 500 ms interface validation)
+/// from inheriting high gameplay thread priority.
+pub fn lower_background_priority() {
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::System::Threading::*;
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    }
+    #[cfg(target_os = "linux")]
+    unsafe {
+        libc::setpriority(libc::PRIO_PROCESS, 0, 5);
+    }
+}
+
 /// Installs a shutdown signal handler.
 ///
 /// `requested` is set as soon as a shutdown signal arrives; the main loop
@@ -234,8 +248,9 @@ pub fn install_shutdown_handler(
 #[cfg(windows)]
 pub fn raise_input_priority() {
     use windows_sys::Win32::System::Threading::{
-        AvSetMmThreadCharacteristicsW, GetCurrentProcess, GetCurrentThread, HIGH_PRIORITY_CLASS,
-        SetPriorityClass, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+        AVRT_PRIORITY_CRITICAL, AvSetMmThreadCharacteristicsW, AvSetMmThreadPriority,
+        GetCurrentProcess, GetCurrentThread, HIGH_PRIORITY_CLASS, SetPriorityClass,
+        SetThreadPriority, THREAD_PRIORITY_HIGHEST,
     };
     let process_ok = unsafe { SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS) } != 0;
     let thread_ok = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) } != 0;
@@ -252,6 +267,9 @@ pub fn raise_input_priority() {
     let task: Vec<u16> = "Pro Audio".encode_utf16().chain(Some(0)).collect();
     let handle = unsafe { AvSetMmThreadCharacteristicsW(task.as_ptr(), &mut task_index) };
     let mmcss_ok = !handle.is_null();
+    if mmcss_ok {
+        let _ = unsafe { AvSetMmThreadPriority(handle, AVRT_PRIORITY_CRITICAL) };
+    }
     MMCSS_GRANTED.store(mmcss_ok, std::sync::atomic::Ordering::Relaxed);
     if !mmcss_ok {
         eprintln!("warning: Windows did not grant MMCSS input scheduling");

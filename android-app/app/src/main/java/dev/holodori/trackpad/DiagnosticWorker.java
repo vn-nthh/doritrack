@@ -4,7 +4,6 @@ import android.app.ActivityManager;
 import android.content.Context;
 import android.os.Build;
 import android.os.PowerManager;
-import android.os.Process;
 import android.os.SystemClock;
 import android.util.Log;
 
@@ -25,12 +24,14 @@ final class DiagnosticWorker {
 
     private static final String TAG = "HolodoriSecure";
     private static final long ENVIRONMENT_INTERVAL_NANOS = 2_000_000_000L;
+    private static final long DRAIN_INTERVAL_MILLIS = 100L;
     private static final int MAX_REPORT_FILES = 16;
 
     final DiagnosticRecorder recorder = new DiagnosticRecorder();
     /** Discarded control datagrams: bad tag, packet replay, malformed. */
     final AtomicLongArray controlDrops = new AtomicLongArray(3);
     private final AtomicInteger producers = new AtomicInteger();
+    private final Object stopLock = new Object();
     private final Context context;
     private final SecureProtocol.TransportKind transport;
     private final BindingSource binding;
@@ -68,16 +69,20 @@ final class DiagnosticWorker {
     }
 
     void stop() {
-        stopping = true;
+        synchronized (stopLock) {
+            stopping = true;
+            stopLock.notifyAll();
+        }
     }
 
     private void run() {
-        Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND);
+        ThreadPriority.lowerDiagnostic();
         PowerManager power = (PowerManager) context.getSystemService(Context.POWER_SERVICE);
         ActivityManager.RunningAppProcessInfo process = new ActivityManager.RunningAppProcessInfo();
         long[] environment = new long[DiagnosticRecorder.WIDTH];
         long[] dropTotals = new long[controlDrops.length()];
         long nextEnvironment = 0;
+        NetworkBinding sampledBinding = null;
         String selectedInterface = "unavailable";
         int trafficClass = -1;
         try {
@@ -103,7 +108,10 @@ final class DiagnosticWorker {
                         if (current != null) {
                             environment[8] = current.diagnosticWifiLockHeld();
                             selectedInterface = current.diagnosticInterface();
-                            trafficClass = current.socket().getTrafficClass();
+                            if (current != sampledBinding) {
+                                trafficClass = current.socket().getTrafficClass();
+                                sampledBinding = current;
+                            }
                             current.diagnosticSignal(environment);
                         }
                         // Clock-domain/suspend evidence; no subtraction from event ages.
@@ -123,7 +131,13 @@ final class DiagnosticWorker {
                     }
                 }
                 if (stopping && producers.get() == 0) break;
-                Thread.sleep(4);
+                synchronized (stopLock) {
+                    if (!stopping) {
+                        stopLock.wait(DRAIN_INTERVAL_MILLIS);
+                    } else if (producers.get() != 0) {
+                        stopLock.wait(16L);
+                    }
+                }
             }
             recorder.drain();
             writeReport(selectedInterface, trafficClass);

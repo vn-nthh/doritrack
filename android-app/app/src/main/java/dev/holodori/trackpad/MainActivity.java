@@ -6,8 +6,8 @@ import android.net.Uri;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
-import android.os.Process;
 import android.view.Display;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.WindowManager;
 import android.widget.Toast;
@@ -47,18 +47,38 @@ public final class MainActivity extends Activity implements
     @Override
     protected void onCreate(Bundle state) {
         super.onCreate(state);
-        Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY);
+        ThreadPriority.raiseHotPath();
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         hideSystemUi();
         showSetup();
     }
 
     @Override
+    public boolean dispatchTouchEvent(MotionEvent event) {
+        if (playing && trackpadView != null && trackpadView.dispatchLockedTouch(event)) {
+            return true;
+        }
+        return super.dispatchTouchEvent(event);
+    }
+
+    @Override
     protected void onResume() {
         super.onResume();
         hideSystemUi();
-        if (playing && transport != null && !transport.isRunning()) {
-            transport.open();
+        if (playing) {
+            ThreadPriority.raiseHotPath();
+            if (transport != null && !transport.isRunning()) {
+                transport.open();
+            }
+        }
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (hasFocus && playing) {
+            // Re-assert after Android's top-app boost resets the UI thread to -10.
+            ThreadPriority.raiseHotPath();
         }
     }
 
@@ -76,7 +96,10 @@ public final class MainActivity extends Activity implements
             showSetup();
             return;
         }
-        if (setupView != null && setupView.handleBack()) return;
+        if (setupView != null && setupView.getVisibility() == View.VISIBLE
+                && setupView.handleBack()) {
+            return;
+        }
         super.onBackPressed();
     }
 
@@ -84,14 +107,29 @@ public final class MainActivity extends Activity implements
         playing = false;
         trackpadView = null;
         preferFastestDisplayMode(false);
-        setupView = new SetupView(this, this);
-        setContentView(setupView);
-        try {
-            setupView.setPaired(new CredentialStore(this).isPaired());
-        } catch (CredentialStore.CredentialException error) {
-            setupView.setPaired(false);
-            setupView.finishPairing(false, error.getMessage());
-        }
+        SetupView view = new SetupView(this, this);
+        view.setVisibility(View.INVISIBLE);
+        setupView = view;
+        setContentView(view);
+        Thread loader = new Thread(() -> {
+            boolean paired = false;
+            String errorMessage = null;
+            try {
+                paired = new CredentialStore(this).isPaired();
+            } catch (CredentialStore.CredentialException error) {
+                errorMessage = error.getMessage();
+            }
+            boolean isPaired = paired;
+            String message = errorMessage;
+            runOnUiThread(() -> {
+                if (destroyed || setupView != view) return;
+                view.setPaired(isPaired);
+                if (message != null) view.finishPairing(false, message);
+                view.setVisibility(View.VISIBLE);
+            });
+        }, "Load pairing state");
+        loader.setDaemon(true);
+        loader.start();
     }
 
     /**
@@ -163,6 +201,7 @@ public final class MainActivity extends Activity implements
         );
         setupView = null;
         playing = true;
+        ThreadPriority.raiseHotPath();
         reconnectDelayMillis = RECONNECT_MIN_MILLIS;
         setContentView(trackpadView);
         preferFastestDisplayMode(true);
@@ -198,7 +237,10 @@ public final class MainActivity extends Activity implements
             if (liveConnection) {
                 cancelReconnect();
                 reconnectDelayMillis = RECONNECT_MIN_MILLIS;
-            } else if (!destroyed && !transportRunning) {
+            } else if (!transport.shouldReconnect()) {
+                cancelReconnect();
+            } else if (!destroyed && !transportRunning
+                    && (message == null || !message.startsWith("Searching for"))) {
                 scheduleReconnect();
             }
         });

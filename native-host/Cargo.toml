@@ -59,3 +59,7 @@ path = "src/bin/probe.rs"
 [[bin]]
 name = "holodori-touch-smoke"
 path = "src/bin/smoke.rs"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

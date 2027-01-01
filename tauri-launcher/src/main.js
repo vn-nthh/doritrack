@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { version } from "../package.json";
 import "./styles.css";
 import { mountLinkArt, setLinkArt } from "./art.js";
@@ -46,6 +47,7 @@ const separateRepressesInput = $("#separate-represses");
 const openReportsButton = $("#open-reports");
 const legacyV4Input = $("#legacy-v4");
 const localOnlyTetherInput = $("#local-only-tether");
+const tetherPref = localOnlyTetherInput.closest(".usb-only");
 const adminAction = $("#admin-action");
 const adminActionText = $("#admin-action-text");
 const prefsAdminButton = $("#prefs-restart-as-admin");
@@ -104,10 +106,16 @@ let noticeTimer;
 let noticeSource = null;
 let dismissedPhaseNotice = "";
 let lastFitScreen = null;
+let lastStatusSeq = 0;
+let lastStatusKey = "";
+let lastPatternKey = "";
+let exitPollTimer = null;
+let exitPollRuntimeId = null;
 
-const stageArt = Array.from(document.querySelectorAll('[data-art="stage"]')).map((el) =>
-  mountLinkArt(el, store.transport ?? "usb", "idle"),
-);
+const stageArt = Array.from(document.querySelectorAll('[data-art="stage"]')).map((el) => ({
+  screen: el.closest(".screen")?.dataset.screen ?? null,
+  svg: mountLinkArt(el, store.transport ?? "usb", "idle"),
+}));
 transportCards.forEach((card) => {
   mountLinkArt(card.querySelector(".card-art"), card.dataset.transport, "idle");
 });
@@ -186,13 +194,19 @@ function render() {
   const showPattern = (stage === "pattern" || stage === "approve") && pattern.length === 8;
   pairPattern.hidden = !showPattern;
   if (showPattern) {
-    pairPattern.replaceChildren(
-      ...pattern.map((lane) => {
-        const item = document.createElement("li");
-        item.textContent = String(lane);
-        return item;
-      }),
-    );
+    const patternKey = pattern.join(",");
+    if (patternKey !== lastPatternKey) {
+      lastPatternKey = patternKey;
+      pairPattern.replaceChildren(
+        ...pattern.map((lane) => {
+          const item = document.createElement("li");
+          item.textContent = String(lane);
+          return item;
+        }),
+      );
+    }
+  } else {
+    lastPatternKey = "";
   }
   pairButton.hidden = stage !== "start";
   approveButton.hidden = stage !== "approve";
@@ -227,7 +241,9 @@ function render() {
   } else if (screen === "play") {
     link = presentation.link;
   }
-  stageArt.forEach((svg) => setLinkArt(svg, transport(), link));
+  stageArt.forEach(({ screen: ownerScreen, svg }) =>
+    setLinkArt(svg, transport(), ownerScreen === screen ? link : "idle"),
+  );
 
   // Preferences.
   keySlots.forEach((slot) => {
@@ -261,7 +277,6 @@ function render() {
 
 function renderTetherOption(running, wifi) {
   const supported = localOnlyTetherSupported(elevationModel);
-  const tetherPref = localOnlyTetherInput.closest(".usb-only");
   tetherPref.hidden = elevationModel !== undefined && !supported;
   if (!supported) {
     adminAction.hidden = true;
@@ -295,11 +310,46 @@ function renderTetherOption(running, wifi) {
   adminAction.hidden = wifi || !needsAdmin;
 }
 
-function applyHostStatus(result) {
+function clearExitPoll() {
+  if (exitPollTimer !== null) {
+    clearTimeout(exitPollTimer);
+    exitPollTimer = null;
+  }
+  exitPollRuntimeId = null;
+}
+
+function scheduleExitPoll(runtimeId, delayMs = 25) {
+  if (runtimeId == null || !status.running || status.runtime_id !== runtimeId) return;
+  if (exitPollTimer !== null && exitPollRuntimeId === runtimeId) return;
+  clearExitPoll();
+  exitPollRuntimeId = runtimeId;
+  exitPollTimer = setTimeout(() => {
+    exitPollTimer = null;
+    refreshStatus({ waitForExitRuntimeId: runtimeId });
+  }, delayMs);
+}
+
+function applyHostStatus(result, { forceRender = false } = {}) {
+  const next = result ?? {};
+  if (typeof next.seq === "number" && next.seq < lastStatusSeq) return;
+  if (typeof next.seq === "number") lastStatusSeq = next.seq;
+  const { seq: _seq, ...comparable } = next;
+  const nextKey = JSON.stringify(comparable);
+  if (booted && nextKey === lastStatusKey) {
+    if (forceRender) {
+      stopping = Boolean(status.stopping);
+      render();
+    }
+    return;
+  }
+  lastStatusKey = nextKey;
   const wasPaired = Boolean(status.paired);
   const wasPairing = Boolean(status.pairing);
-  status = result ?? {};
+  status = next;
   stopping = Boolean(status.stopping);
+  if (!status.running || (exitPollRuntimeId !== null && status.runtime_id !== exitPollRuntimeId)) {
+    clearExitPoll();
+  }
   if (!status.pairing) approvalSent = false;
   if (wasPairing && !status.pairing && status.paired && !wasPaired) {
     showNotice("Paired.");
@@ -311,13 +361,39 @@ function applyHostStatus(result) {
   render();
 }
 
-async function refreshStatus() {
+async function refreshStatus({ waitForExitRuntimeId = null } = {}) {
   try {
     applyHostStatus(await invoke("host_status"));
+    if (waitForExitRuntimeId !== null) {
+      scheduleExitPoll(waitForExitRuntimeId, 25);
+    }
   } catch (error) {
+    if (waitForExitRuntimeId !== null) {
+      scheduleExitPoll(waitForExitRuntimeId, 100);
+    }
     if (!booted) return;
     fail(error);
   }
+}
+
+function updateAnimationPause() {
+  app.classList.toggle("animations-paused", document.hidden || !document.hasFocus());
+}
+
+async function subscribeHostStatus() {
+  try {
+    await listen("host-status-changed", (event) => {
+      const payload = event.payload;
+      const waitForExitRuntimeId =
+        payload && typeof payload === "object" && payload.kind === "eof"
+          ? payload.runtime_id
+          : null;
+      refreshStatus({ waitForExitRuntimeId });
+    });
+  } catch {
+    setInterval(refreshStatus, 250);
+  }
+  await refreshStatus();
 }
 
 // --- elevation / Linux tether policy -------------------------------------
@@ -560,6 +636,7 @@ async function startHost() {
         legacyV4,
         separateRepresses: separateRepressesInput.checked,
       }),
+      { forceRender: true },
     );
   } catch (error) {
     fail(error);
@@ -572,7 +649,9 @@ async function stopHost() {
   try {
     stopping = true;
     render();
-    applyHostStatus(await invoke("stop_host"));
+    const targetRuntimeId = status.runtime_id ?? null;
+    applyHostStatus(await invoke("stop_host"), { forceRender: true });
+    scheduleExitPoll(status.runtime_id ?? targetRuntimeId, 25);
   } catch (error) {
     stopping = false;
     fail(error);
@@ -631,7 +710,7 @@ approveButton.addEventListener("click", async () => {
   try {
     approveButton.disabled = true;
     approvalSent = true;
-    applyHostStatus(await invoke("approve_pairing"));
+    applyHostStatus(await invoke("approve_pairing"), { forceRender: true });
   } catch (error) {
     approvalSent = false;
     fail(error);
@@ -752,6 +831,10 @@ async function fitWindowToContent() {
   }
 }
 
+document.addEventListener("visibilitychange", updateAnimationPause);
+window.addEventListener("blur", updateAnimationPause);
+window.addEventListener("focus", updateAnimationPause);
+updateAnimationPause();
+
 initElevation();
-setInterval(refreshStatus, 250);
-refreshStatus();
+subscribeHostStatus();

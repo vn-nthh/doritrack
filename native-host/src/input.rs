@@ -113,6 +113,65 @@ pub fn receive_ordered(
     }
 }
 
+/// Apply an already-expected frame straight to `sink` without copying it into
+/// the reorder ring; out-of-order frames clone into the ring only if retained.
+pub fn receive_and_commit_ordered(
+    ordered: &mut OrderedFrames,
+    sink: &mut impl InputSink,
+    metrics: &mut HostMetrics,
+    frame: &TouchFrame,
+    arrival: Instant,
+    stopping: &AtomicBool,
+) -> io::Result<bool> {
+    if ordered.accepts_in_order(frame) {
+        if let Some(event) = metrics.receive_event(frame, arrival, false) {
+            metrics.record(event);
+        }
+        accept_with_retry(frame, sink, metrics, stopping)?;
+        ordered.commit_in_order(frame.session_id, frame.sequence);
+        if ordered.buffered_count() > 0 {
+            commit_ready(ordered, sink, metrics, stopping)?;
+        }
+        return Ok(true);
+    }
+    receive_ordered_ref(ordered, metrics, frame, arrival);
+    if ordered.buffered_count() > 0 {
+        commit_ready(ordered, sink, metrics, stopping)
+    } else {
+        Ok(false)
+    }
+}
+
+fn receive_ordered_ref(
+    ordered: &mut OrderedFrames,
+    metrics: &mut HostMetrics,
+    frame: &TouchFrame,
+    arrival: Instant,
+) {
+    let (session, sequence) = (frame.session_id, frame.sequence);
+    let same_session = ordered.session_id() == Some(session);
+    let expected = ordered.expected_sequence();
+    let replay = same_session && (sequence < expected || ordered.contains_sequence(sequence));
+    if same_session
+        && !replay
+        && sequence > expected
+        && sequence - expected < crate::protocol::MAX_REORDERED_FRAMES as u64
+    {
+        metrics.observe_gap(session, expected, sequence);
+    }
+    let observation = metrics.receive_event(frame, arrival, replay);
+    let buffered = ordered.will_buffer(frame);
+    if buffered {
+        ordered.push(frame.clone());
+    }
+    if let Some(mut event) = observation {
+        if !replay && !buffered {
+            event.0[0] = crate::diagnostics::REJECT;
+        }
+        metrics.record(event);
+    }
+}
+
 /// Borrow each frame until the sink accepts it; neither copying nor early ACK is necessary.
 pub fn commit_ready(
     ordered: &mut OrderedFrames,
@@ -122,32 +181,7 @@ pub fn commit_ready(
 ) -> io::Result<bool> {
     let mut progressed = false;
     while let Some(frame) = ordered.next_ready() {
-        let retry_started = Instant::now();
-        let mut retries = 0;
-        let failure = loop {
-            match sink.accept(frame) {
-                Ok(()) => break None,
-                Err(error) => {
-                    retries += 1;
-                    let stopped = stopping.load(Ordering::Relaxed);
-                    if stopped || retry_started.elapsed() >= SINK_STALL_TIMEOUT {
-                        break Some((error, stopped));
-                    }
-                    std::thread::yield_now();
-                }
-            }
-        };
-        let code = failure
-            .as_ref()
-            .map(|(error, _)| error.raw_os_error().unwrap_or(-1));
-        metrics.observe_sink(frame, retry_started, Instant::now(), retries, code);
-        if let Some((error, stopped)) = failure {
-            return Err(if stopped {
-                io::Error::new(io::ErrorKind::Interrupted, "controller stopped")
-            } else {
-                io::Error::new(io::ErrorKind::TimedOut, error)
-            });
-        }
+        accept_with_retry(frame, sink, metrics, stopping)?;
         if !ordered.commit_ready() {
             return Err(io::Error::other(
                 "accepted frame was missing from the receive window",
@@ -156,6 +190,44 @@ pub fn commit_ready(
         progressed = true;
     }
     Ok(progressed)
+}
+
+fn accept_with_retry(
+    frame: &TouchFrame,
+    sink: &mut impl InputSink,
+    metrics: &mut HostMetrics,
+    stopping: &AtomicBool,
+) -> io::Result<()> {
+    let record_metrics = metrics.enabled();
+    let started = Instant::now();
+    let mut retries = 0;
+    let failure = loop {
+        match sink.accept(frame) {
+            Ok(()) => break None,
+            Err(error) => {
+                retries += 1;
+                let stopped = stopping.load(Ordering::Relaxed);
+                if stopped || started.elapsed() >= SINK_STALL_TIMEOUT {
+                    break Some((error, stopped));
+                }
+                std::thread::yield_now();
+            }
+        }
+    };
+    if record_metrics {
+        let code = failure
+            .as_ref()
+            .map(|(error, _)| error.raw_os_error().unwrap_or(-1));
+        metrics.observe_sink(frame, started, Instant::now(), retries, code);
+    }
+    if let Some((error, stopped)) = failure {
+        return Err(if stopped {
+            io::Error::new(io::ErrorKind::Interrupted, "controller stopped")
+        } else {
+            io::Error::new(io::ErrorKind::TimedOut, error)
+        });
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -190,5 +262,71 @@ mod tests {
         assert_eq!(deferred_read_timeout(&late, base), Duration::from_millis(1));
         let far = Deferred(Some(Instant::now() + Duration::from_millis(30)));
         assert_eq!(deferred_read_timeout(&far, base), base);
+    }
+
+    struct SlowFirstFailureSink {
+        delay: Duration,
+        accept_calls: usize,
+        service_calls: usize,
+    }
+
+    impl InputSink for SlowFirstFailureSink {
+        fn accept(&mut self, _: &TouchFrame) -> io::Result<()> {
+            self.accept_calls += 1;
+            if self.accept_calls == 1 {
+                std::thread::sleep(self.delay);
+                return Err(io::Error::from(io::ErrorKind::WouldBlock));
+            }
+            Ok(())
+        }
+        fn has_active_input(&self) -> bool {
+            false
+        }
+        fn cancel_all(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+        fn service(&mut self) -> io::Result<()> {
+            self.service_calls += 1;
+            if self.service_calls == 1 {
+                std::thread::sleep(self.delay);
+                return Err(io::Error::from(io::ErrorKind::WouldBlock));
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn accept_with_retry_enforces_stall_deadline_consistently_regardless_of_diagnostics() {
+        let stopping = AtomicBool::new(false);
+        let frame = TouchFrame::default();
+        for diagnostics in [false, true] {
+            let mut sink = SlowFirstFailureSink {
+                delay: SINK_STALL_TIMEOUT + Duration::from_millis(2),
+                accept_calls: 0,
+                service_calls: 0,
+            };
+            let mut metrics = HostMetrics::new(diagnostics, 8.333, 6);
+            let error = accept_with_retry(&frame, &mut sink, &mut metrics, &stopping)
+                .expect_err("first stalled submission past 8 ms must time out");
+            assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+            assert_eq!(
+                sink.accept_calls, 1,
+                "diagnostics={diagnostics} must not retry past the stall deadline"
+            );
+        }
+    }
+
+    #[test]
+    fn service_deferred_enforces_stall_deadline_across_first_failure() {
+        let stopping = AtomicBool::new(false);
+        let mut sink = SlowFirstFailureSink {
+            delay: SINK_STALL_TIMEOUT + Duration::from_millis(2),
+            accept_calls: 0,
+            service_calls: 0,
+        };
+        let error = service_deferred(&mut sink, &stopping)
+            .expect_err("first stalled deferred submission past 8 ms must time out");
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(sink.service_calls, 1);
     }
 }

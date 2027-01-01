@@ -12,19 +12,35 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 const QUEUE_CAPACITY: usize = 16_384;
+const _: () = assert!(QUEUE_CAPACITY.is_power_of_two() && QUEUE_CAPACITY > 0);
+const WORKER_IDLE_POLL: Duration = Duration::from_millis(16);
+
+#[repr(align(64))]
+struct CachePadded<T>(T);
+
+struct ProducerCursor {
+    write: AtomicUsize,
+    cached_read: UnsafeCell<usize>,
+}
+
+struct ConsumerCursor {
+    read: AtomicUsize,
+    cached_write: UnsafeCell<usize>,
+}
 
 // Private SPSC ownership: only HostMetrics (&mut self) writes, only its worker
 // reads. No cloned producer API exists. Acquire/release protects slot reuse;
 // there is no CAS, mutex, wakeup syscall, wait, or allocation on publication.
+// Producer and consumer cursors live on separate 64-byte lines to avoid false sharing.
 struct Queue {
     slots: Box<[UnsafeCell<Event>]>,
-    read: AtomicUsize,
-    write: AtomicUsize,
-    stopped: AtomicBool,
+    consumer: CachePadded<ConsumerCursor>,
+    producer: CachePadded<ProducerCursor>,
+    stopped: CachePadded<AtomicBool>,
 }
 
-// SAFETY: slots are accessed only between the single-producer/single-consumer
-// index handoffs in push/pop. The producer never overwrites unread storage.
+// SAFETY: slots and cached cursors are accessed only by their owning side
+// between the single-producer/single-consumer index handoffs in push/pop.
 unsafe impl Sync for Queue {}
 
 impl Queue {
@@ -33,31 +49,53 @@ impl Queue {
             slots: (0..QUEUE_CAPACITY)
                 .map(|_| UnsafeCell::new(Event::default()))
                 .collect(),
-            read: AtomicUsize::new(0),
-            write: AtomicUsize::new(0),
-            stopped: AtomicBool::new(false),
+            consumer: CachePadded(ConsumerCursor {
+                read: AtomicUsize::new(0),
+                cached_write: UnsafeCell::new(0),
+            }),
+            producer: CachePadded(ProducerCursor {
+                write: AtomicUsize::new(0),
+                cached_read: UnsafeCell::new(0),
+            }),
+            stopped: CachePadded(AtomicBool::new(false)),
         }
     }
     fn push(&self, event: Event) -> bool {
-        let write = self.write.load(Ordering::Relaxed);
-        if write.wrapping_sub(self.read.load(Ordering::Acquire)) == QUEUE_CAPACITY {
-            return false;
+        let write = self.producer.0.write.load(Ordering::Relaxed);
+        // SAFETY: only the single producer reads or updates `cached_read`.
+        let cached_read = unsafe { &mut *self.producer.0.cached_read.get() };
+        if write.wrapping_sub(*cached_read) == QUEUE_CAPACITY {
+            *cached_read = self.consumer.0.read.load(Ordering::Acquire);
+            if write.wrapping_sub(*cached_read) == QUEUE_CAPACITY {
+                return false;
+            }
         }
         // SAFETY: this slot has been released by the only consumer.
         unsafe {
-            *self.slots[write % QUEUE_CAPACITY].get() = event;
+            *self.slots[write & (QUEUE_CAPACITY - 1)].get() = event;
         }
-        self.write.store(write.wrapping_add(1), Ordering::Release);
+        self.producer
+            .0
+            .write
+            .store(write.wrapping_add(1), Ordering::Release);
         true
     }
     fn pop(&self) -> Option<Event> {
-        let read = self.read.load(Ordering::Relaxed);
-        if read == self.write.load(Ordering::Acquire) {
-            return None;
+        let read = self.consumer.0.read.load(Ordering::Relaxed);
+        // SAFETY: only the single consumer reads or updates `cached_write`.
+        let cached_write = unsafe { &mut *self.consumer.0.cached_write.get() };
+        if read == *cached_write {
+            *cached_write = self.producer.0.write.load(Ordering::Acquire);
+            if read == *cached_write {
+                return None;
+            }
         }
         // SAFETY: publication completed, and the producer cannot reuse until read advances.
-        let event = unsafe { *self.slots[read % QUEUE_CAPACITY].get() };
-        self.read.store(read.wrapping_add(1), Ordering::Release);
+        let event = unsafe { *self.slots[read & (QUEUE_CAPACITY - 1)].get() };
+        self.consumer
+            .0
+            .read
+            .store(read.wrapping_add(1), Ordering::Release);
         Some(event)
     }
 }
@@ -93,14 +131,14 @@ impl HostMetrics {
                         while let Some(event) = consumer.pop() {
                             analysis.observe(event);
                         }
-                        if consumer.stopped.load(Ordering::Acquire) {
+                        if consumer.stopped.0.load(Ordering::Acquire) {
                             while let Some(event) = consumer.pop() {
                                 analysis.observe(event);
                             }
                             break;
                         }
                         // This delays only diagnosis. The input thread never wakes or waits for us.
-                        thread::sleep(Duration::from_millis(4));
+                        thread::sleep(WORKER_IDLE_POLL);
                     }
                     analysis
                 })
@@ -261,7 +299,7 @@ impl HostMetrics {
     }
     fn finish(&mut self) -> io::Result<()> {
         if let Some(mut recorder) = self.recorder.take() {
-            recorder.queue.stopped.store(true, Ordering::Release);
+            recorder.queue.stopped.0.store(true, Ordering::Release);
             let mut analysis =
                 recorder.worker.take().unwrap().join().map_err(|_| {
                     io::Error::other("diagnostic worker failed; coverage unavailable")

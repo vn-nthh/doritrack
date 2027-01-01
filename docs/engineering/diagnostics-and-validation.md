@@ -148,6 +148,15 @@ reverse_bound = phone_control_receive - host_control_send  + [lower, upper]
   - Identifies the winning copy (`first`, `redundant`, or `repair`) **only** when
     exactly one Android attempt (`kind=21`) has `encryption_start == host
     winning_send`, labeling coarse-clock ties `"ambiguous timestamp"`.
+  - Separates callback-to-queue, queue-to-first-selection, first-selection-to-send
+    and winning seal/send time. The Android summary reports
+    `current_callback_to_queue_ns` for current gameplay samples and
+    `acked_current_queue_to_first_selection_ns` for those retired by an ACK.
+    Queue time is captured under the lock before serialization, so the second
+    interval includes framing and scheduling. It cannot isolate CPU wake time.
+  - Flags copies of one frame whose Android attempts started at least 10 ms
+    apart but whose host reads were less than 1 ms apart. This compares two
+    local intervals. Sender work, transit and host scheduling can all contribute.
   - Merges cross-device incidents **only** when non-zero sessions match and
     affected sequence ranges overlap (never on shared pre-context alone).
   - Never labels missing host evidence as "packet loss"; distinguishes OS

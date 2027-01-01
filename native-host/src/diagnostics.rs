@@ -150,6 +150,8 @@ pub struct Analysis {
     #[serde(skip)]
     pending: Vec<Option<Event>>,
     #[serde(skip)]
+    pending_count: usize,
+    #[serde(skip)]
     forward_bounds: Vec<Option<[u64; 2]>>,
     #[serde(skip)]
     clock: Option<(u64, u64, i128, i128)>,
@@ -186,6 +188,7 @@ impl Analysis {
             diagnostic_drop_span_ns: None,
             last_event_ns: 0,
             pending: vec![None; crate::protocol::MAX_REORDERED_FRAMES],
+            pending_count: 0,
             forward_bounds: vec![None; crate::protocol::MAX_REORDERED_FRAMES],
             clock: None,
             history: VecDeque::with_capacity(CONTEXT),
@@ -345,8 +348,12 @@ impl Analysis {
     }
 
     fn discard_pending(&mut self, e: Event) {
+        if self.pending_count == 0 {
+            return;
+        }
         for i in 0..self.pending.len() {
             if let Some(frame) = self.pending[i].take() {
+                self.pending_count -= 1;
                 self.count("observed_uncommitted_at_boundary", 1);
                 if frame.0[9] & 1 != 0 {
                     self.count("gameplay_uncommitted_at_boundary", 1);
@@ -445,6 +452,8 @@ impl Analysis {
                 if self.pending[slot].is_some() {
                     self.count("diagnostic_pending_collision", 1);
                     self.anomaly(e, "diagnostic_coverage_gap");
+                } else {
+                    self.pending_count += 1;
                 }
                 self.pending[slot] = Some(e);
                 self.forward_bounds[slot] = forward;
@@ -499,6 +508,7 @@ impl Analysis {
                     }
                     if d[0] == ACCEPT {
                         self.pending[slot] = None;
+                        self.pending_count -= 1;
                         if f[9] & 1 != 0 {
                             self.count("gameplay_os_accepted", 1);
                             // No cross-clock subtraction: local components are a lower
@@ -578,7 +588,7 @@ impl Analysis {
                         self.gap = None;
                     }
                     if self.gap.is_none()
-                        && self.pending.iter().all(Option::is_none)
+                        && self.pending_count == 0
                         && let Some(index) = self.active
                     {
                         let incident = &mut self.incidents[index];
@@ -594,6 +604,7 @@ impl Analysis {
                 let slot = d[3] as usize % self.pending.len();
                 if self.pending[slot].is_some_and(|p| p.0[2..4] == d[2..4]) {
                     self.pending[slot] = None;
+                    self.pending_count -= 1;
                 }
                 self.anomaly(e, "protocol_frame_rejected");
             }
