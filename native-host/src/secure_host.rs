@@ -533,8 +533,9 @@ fn serve_gameplay_inner(
             service_deferred(sink, stopping)?;
             let mut max_wait = READ_TIMEOUT;
             if active_input {
-                let remaining = ACTIVE_INPUT_SILENCE_TIMEOUT
-                    .saturating_sub(Instant::now().saturating_duration_since(control.last_committed_frame));
+                let remaining = ACTIVE_INPUT_SILENCE_TIMEOUT.saturating_sub(
+                    Instant::now().saturating_duration_since(control.last_committed_frame),
+                );
                 if remaining.is_zero() {
                     check_active_watchdog(true, &control, ordered, metrics, Instant::now())?;
                 }
@@ -1158,9 +1159,9 @@ impl SecureConnection {
         if let Some((request, response)) = self.cached_handshake.as_ref()
             && datagram == request
         {
-            let allow_resend = self
-                .last_cached_handshake_reply
-                .is_none_or(|last| arrival.saturating_duration_since(last) >= DUPLICATE_ACK_HOLDOFF);
+            let allow_resend = self.last_cached_handshake_reply.is_none_or(|last| {
+                arrival.saturating_duration_since(last) >= DUPLICATE_ACK_HOLDOFF
+            });
             if allow_resend {
                 send_plain_peer_redundant(
                     &self.socket,
@@ -2332,7 +2333,8 @@ fn best_interface_is(peer: SocketAddr, index: u32) -> bool {
     dest.sin_port = v4.port().to_be();
     dest.sin_addr.S_un.S_addr = u32::from_ne_bytes(v4.ip().octets());
     let mut best_index = 0_u32;
-    let status = unsafe { GetBestInterfaceEx((&raw const dest).cast::<SOCKADDR>(), &mut best_index) };
+    let status =
+        unsafe { GetBestInterfaceEx((&raw const dest).cast::<SOCKADDR>(), &mut best_index) };
     status == 0 && best_index == index
 }
 

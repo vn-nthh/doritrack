@@ -580,9 +580,7 @@ fn run_secure_controller(options: &Options) -> Result<(), Box<dyn Error>> {
         // Only revalidate immediately when local-only tether route mutation ran
         // between discovery and IK2; otherwise `accept()` just vetted the route.
         #[cfg(windows)]
-        if route_policy_applied
-            && let Err(error) = pending.revalidate_interface()
-        {
+        if route_policy_applied && let Err(error) = pending.revalidate_interface() {
             status.publish(HostPhase::Recovering);
             eprintln!(
                 "selected interface changed after authentication: {error}; retrying fresh IK"
@@ -658,9 +656,7 @@ fn should_reuse_listener(error: &SecureHostError) -> bool {
     match error {
         SecureHostError::Io(io_error) => matches!(
             io_error.kind(),
-            io::ErrorKind::TimedOut
-                | io::ErrorKind::ConnectionAborted
-                | io::ErrorKind::InvalidData
+            io::ErrorKind::TimedOut | io::ErrorKind::ConnectionAborted | io::ErrorKind::InvalidData
         ),
         SecureHostError::Wire(_)
         | SecureHostError::Authentication(_)

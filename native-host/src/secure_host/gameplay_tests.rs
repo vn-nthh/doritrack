@@ -897,7 +897,14 @@ fn unconnected_listener_connection_commits_and_reuses_socket_without_allocating(
     send_and_process(0, ACTION_CANCEL);
     let (_, allocations) = crate::allocation_check::count(|| {
         for sequence in 1..64 {
-            send_and_process(sequence, if sequence % 2 == 1 { ACTION_DOWN } else { ACTION_UP });
+            send_and_process(
+                sequence,
+                if sequence % 2 == 1 {
+                    ACTION_DOWN
+                } else {
+                    ACTION_UP
+                },
+            );
         }
     });
     assert_eq!(allocations, 0, "unconnected send_to must not allocate");
@@ -910,7 +917,14 @@ fn unconnected_listener_connection_commits_and_reuses_socket_without_allocating(
     acceptor.return_listener(connection);
     assert!(acceptor.bound.is_some());
     assert_eq!(
-        acceptor.bound.as_ref().unwrap().0.local_addr().unwrap().port(),
+        acceptor
+            .bound
+            .as_ref()
+            .unwrap()
+            .0
+            .local_addr()
+            .unwrap()
+            .port(),
         local_port
     );
     sink.cancel_all().unwrap();
